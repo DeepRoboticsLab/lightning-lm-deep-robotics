@@ -21,6 +21,9 @@ struct LoopCandidate {
     SE3 Tij_;
 
     double ndt_score_ = 0.0;
+    double overlap_ratio_ = 0.0;
+    double inlier_rmse_ = 0.0;
+    bool valid_ = false;
 };
 
 }  // namespace lightning

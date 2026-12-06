@@ -5,6 +5,10 @@
 #ifndef LIGHTNING_LOOP_CLOSING_H
 #define LIGHTNING_LOOP_CLOSING_H
 
+#include <mutex>
+#include <set>
+#include <utility>
+
 #include "common/keyframe.h"
 #include "common/loop_candidate.h"
 #include "utils/async_message_process.h"
@@ -33,13 +37,21 @@ class LoopClosing {
         double ndt_score_th_ = 0.6;  // ndt位姿分值
 
         /// 图优化权重
-        double motion_trans_noise_ = 0.1;               // 位移权重
-        double motion_rot_noise_ = 3.0 * M_PI / 180.0;  // 旋转权重
+        double motion_trans_noise_ = 0.05;              // 关键帧相对位移噪声 (m)
+        double motion_rot_noise_ = 0.3 * M_PI / 180.0;  // 关键帧相对旋转噪声 (rad)
 
-        double loop_trans_noise_ = 0.2;               // 位移权重
-        double loop_rot_noise_ = 3.0 * M_PI / 180.0;  // 旋转权重
+        double loop_trans_noise_ = 0.25;              // 回环位移噪声 (m)
+        double loop_rot_noise_ = 1.5 * M_PI / 180.0;  // 回环旋转噪声 (rad)
 
-        double rk_loop_th_ = 5.2 / 5;  // 回环的RK阈值
+        // 6-DoF chi-squared robust threshold: redescending Cauchy delta = 3.5 (d^2 = 12.25 ≈ chi2_6(0.95)),
+        // outlier chi2 gate = 25.0 (> chi2_6(0.999) = 22.46).
+        double rk_loop_th_ = 3.5;
+        double loop_outlier_chi2_th_ = 25.0;
+
+        // Geometric verification thresholds after coarse-to-fine NDT + fine GICP
+        double min_overlap_ratio_ = 0.65;
+        double max_inlier_rmse_ = 0.30;
+        double max_aligned_origin_dist_ = 20.0;
 
         bool with_height_ = true;
         bool optimize_on_every_keyframe_ = true;
@@ -54,6 +66,8 @@ class LoopClosing {
     /// 向回环中添加一个关键帧
     void AddKF(Keyframe::Ptr kf);
     void WaitUntilIdle() { kf_thread_.WaitUntilIdle(); }
+    /// Final full-convergence global pose-graph refinement before map export.
+    void Finalize();
 
     /// 如果检测到新地回环并发生了优化，则调用回调
     using LoopClosedCallback = std::function<void()>;
@@ -83,6 +97,7 @@ class LoopClosing {
     std::vector<LoopCandidate> candidates_;
 
     AsyncMessageProcess<Keyframe::Ptr> kf_thread_;
+    std::mutex graph_mutex_;  // serializes HandleKF (worker thread) and Finalize (map-save caller)
 
     std::shared_ptr<miao::Optimizer> optimizer_ = nullptr;
 
@@ -91,6 +106,8 @@ class LoopClosing {
 
     std::vector<std::shared_ptr<miao::VertexSE3>> kf_vert_;
     std::vector<std::shared_ptr<miao::EdgeSE3>> edge_loops_;
+    std::vector<double> cumulative_path_len_;
+    std::set<std::pair<uint64_t, uint64_t>> added_loop_pairs_;
 
     LoopClosedCallback loop_cb_;
 };
