@@ -382,21 +382,35 @@ void LaserMapping::ProcessPointCloud2(const sensor_msgs::msg::PointCloud2::Share
     Timer::Evaluate(
         [&, this]() {
             scan_count_++;
-            double timestamp = ToSec(msg->header.stamp);
-            if (timestamp < last_timestamp_lidar_) {
-                LOG(ERROR) << "lidar loop back, dt: " << timestamp - last_timestamp_lidar_;
+            const double head_time = ToSec(msg->header.stamp);
+            if (last_timestamp_lidar_ > 0.0 && head_time < last_timestamp_lidar_ - 1.0) {
+                LOG(ERROR) << "lidar loop back, dt: " << head_time - last_timestamp_lidar_;
                 return;
             }
-
-            LOG(INFO) << "get cloud at " << std::setprecision(14) << timestamp
-                      << ", latest imu: " << last_timestamp_imu_;
 
             CloudPtr cloud(new PointCloudType());
             preprocess_->Process(msg, cloud);
 
+            double scan_beg = head_time;
+            if (preprocess_->HasExactScanTimes()) {
+                const double scan_end = preprocess_->LastScanEndTime();
+                if (scan_end <= last_lidar_end_stamp_) {
+                    LOG(ERROR) << "lidar loop back, dt: " << scan_end - last_lidar_end_stamp_;
+                    return;
+                }
+                scan_beg = preprocess_->LastScanBegTime();
+                last_lidar_end_stamp_ = scan_end;
+            } else if (head_time < last_timestamp_lidar_) {
+                LOG(ERROR) << "lidar loop back, dt: " << head_time - last_timestamp_lidar_;
+                return;
+            }
+
+            LOG(INFO) << "get cloud at " << std::setprecision(14) << scan_beg
+                      << ", latest imu: " << last_timestamp_imu_;
+
             lidar_buffer_.push_back(cloud);
-            time_buffer_.push_back(timestamp);
-            last_timestamp_lidar_ = timestamp;
+            time_buffer_.push_back(scan_beg);
+            last_timestamp_lidar_ = std::max(last_timestamp_lidar_, head_time);
         },
         "Preprocess (Standard)");
 }
@@ -466,13 +480,23 @@ bool LaserMapping::SyncPackages() {
         if (measures_.scan_->points.size() <= 1) {
             LOG(WARNING) << "Too few input point cloud!";
             lidar_end_time_ = measures_.lidar_begin_time_ + lidar_mean_scantime_;
-        } else if (measures_.scan_->points.back().timestamp / double(1000) < 0.5 * lidar_mean_scantime_) {
-            lidar_end_time_ = measures_.lidar_begin_time_ + lidar_mean_scantime_;
         } else {
-            scan_num_++;
-            lidar_end_time_ = measures_.lidar_begin_time_ + measures_.scan_->points.back().timestamp / double(1000);
-            lidar_mean_scantime_ +=
-                (measures_.scan_->points.back().timestamp / double(1000) - lidar_mean_scantime_) / scan_num_;
+            // Dual merged LiDAR clouds are not guaranteed to be sorted by timestamp;
+            // scan for the true maximum relative point timestamp instead of reading back().
+            double max_pt_time_s = measures_.scan_->points.front().timestamp / 1000.0;
+            for (const auto &pt : measures_.scan_->points) {
+                const double pt_s = pt.timestamp / 1000.0;
+                if (std::isfinite(pt_s) && pt_s > max_pt_time_s) {
+                    max_pt_time_s = pt_s;
+                }
+            }
+            if (!std::isfinite(max_pt_time_s) || max_pt_time_s < 0.01 || max_pt_time_s > 0.5) {
+                lidar_end_time_ = measures_.lidar_begin_time_ + lidar_mean_scantime_;
+            } else {
+                scan_num_++;
+                lidar_end_time_ = measures_.lidar_begin_time_ + max_pt_time_s;
+                lidar_mean_scantime_ += (max_pt_time_s - lidar_mean_scantime_) / scan_num_;
+            }
         }
 
         lo::lidar_time_interval = lidar_mean_scantime_;

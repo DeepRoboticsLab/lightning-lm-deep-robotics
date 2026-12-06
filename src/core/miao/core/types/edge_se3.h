@@ -38,7 +38,9 @@ class EdgeSE3 : public BaseBinaryEdge<6, SE3, VertexSE3, VertexSE3> {
 
         SE3 delta = measurement_.inverse() * T12;
         error_.head<3>() = delta.translation();
-        error_.tail<3>() = delta.so3().unit_quaternion().coeffs().head<3>();
+        // Use exact SO(3) Lie-algebra tangent error (radians) to match VertexSE3::OplusImpl,
+        // EdgeSE3Prior, and radian rotation noise sigmas without quaternion half-angle / sign bias.
+        error_.tail<3>() = delta.so3().log();
     }
 };
 
