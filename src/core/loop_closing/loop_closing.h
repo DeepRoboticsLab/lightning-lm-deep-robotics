@@ -55,6 +55,9 @@ class LoopClosing {
     void AddKF(Keyframe::Ptr kf);
     void WaitUntilIdle() { kf_thread_.WaitUntilIdle(); }
 
+    // Experimental multi-view geometry convergence before map export.
+    void Finalize();
+
     /// 如果检测到新地回环并发生了优化，则调用回调
     using LoopClosedCallback = std::function<void()>;
     void SetLoopClosedCB(LoopClosedCallback cb) { loop_cb_ = cb; }
@@ -92,6 +95,7 @@ class LoopClosing {
     std::vector<std::shared_ptr<miao::VertexSE3>> kf_vert_;
     std::vector<std::shared_ptr<miao::EdgeSE3>> edge_loops_;
 
+    size_t finalized_geometry_keyframes_ = 0;
     LoopClosedCallback loop_cb_;
 };
 
