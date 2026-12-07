@@ -1,3 +1,4 @@
+#include "core/loop_closing/plane_bundle.h"
 //
 // Created by xiang on 25-4-21.
 //
@@ -32,6 +33,9 @@ void LoopClosing::Init(const std::string yaml_path) {
     miao::OptimizerConfig config(miao::AlgorithmType::LEVENBERG_MARQUARDT,
                                  miao::LinearSolverType::LINEAR_SOLVER_SPARSE_EIGEN, false);
     config.incremental_mode_ = true;
+    // A stable accumulation order avoids perturbing future loop decisions.
+    // The frontend and registration retain their normal worker settings.
+    config.parallel_ = false;
     optimizer_ = miao::SetupOptimizer<6, 3>(config);
 
     info_motion_.setIdentity();
@@ -363,6 +367,24 @@ void LoopClosing::PoseOptimization() {
 
     // LOG(INFO) << "lc: cur kf " << cur_kf_->GetID() << ", opt: " << cur_kf_->GetOptPose().translation().transpose()
     //           << ", lio: " << cur_kf_->GetLIOPose().translation().transpose();
+}
+
+void LoopClosing::Finalize() {
+    WaitUntilIdle();
+    if (options_.with_height_ || all_keyframes_.empty() ||
+        finalized_geometry_keyframes_ == all_keyframes_.size()) return;
+    plane_bundle::Params parameters;
+    parameters.pair_information = 100.;
+    parameters.rounds = 1;
+    parameters.keyframe_stride = 1;
+    const auto result = plane_bundle::Refine(all_keyframes_, edge_loops_, info_motion_, info_loops_, parameters);
+    // Keep the live pose graph and exported keyframes in the same state.
+    if (result.changed) {
+        for (size_t i = 0; i < kf_vert_.size(); ++i) kf_vert_[i]->SetEstimate(all_keyframes_[i]->GetOptPose());
+        if (loop_cb_) loop_cb_();
+    }
+    // Saving twice without new data must not apply a second geometry pass.
+    finalized_geometry_keyframes_ = all_keyframes_.size();
 }
 
 }  // namespace lightning

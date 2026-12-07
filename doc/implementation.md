@@ -366,3 +366,20 @@ reference. Copy/rename the complete directory for deployment, retaining both
 sidecars when present. Older maps can omit them: ordinary/manual localization
 uses the tiles, and saved-map viewing retains the original frame. Localization
 cannot load a standalone global PCD as a complete tiled map.
+
+### Connected revisit geometry coverage
+
+The final full-3D point-plane optimization starts from accepted loop neighborhoods
+and follows connected historical/query frame pairs in the corrected pose graph.
+Every expansion preserves the existing 20-keyframe gap and 20-metre proximity
+gate. No pair is added without an accepted-loop seed. Per-query three-anchor caps,
+pair information budgets, geometric support checks, robust loss and the existing
+2-metre /0.2-radian cumulative acceptance guard are unchanged. This expands
+observed surface constraints; it does not flatten height or assume route shape.
+
+Candidate coverage expansion has a linear memory budget of 64 frame pairs per
+keyframe (or the original seed count if larger). If exceeded, it atomically falls
+back to the original seed set. Candidate anchors remain distance-ordered; the
+three-anchor budget is consumed only after the existing minimum geometric
+support check passes. Support counts are logged for diagnosis. No extra point
+weight or spatial prior is introduced by extending candidate coverage.
