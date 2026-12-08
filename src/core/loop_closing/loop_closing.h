@@ -5,6 +5,7 @@
 #ifndef LIGHTNING_LOOP_CLOSING_H
 #define LIGHTNING_LOOP_CLOSING_H
 
+#include <mutex>
 #include "common/keyframe.h"
 #include "common/loop_candidate.h"
 #include "utils/async_message_process.h"
@@ -36,10 +37,16 @@ class LoopClosing {
         double motion_trans_noise_ = 0.1;               // 位移权重
         double motion_rot_noise_ = 3.0 * M_PI / 180.0;  // 旋转权重
 
-        double loop_trans_noise_ = 0.2;               // 位移权重
-        double loop_rot_noise_ = 3.0 * M_PI / 180.0;  // 旋转权重
+        double loop_trans_noise_ = 0.15;               // 位移权重
+        double loop_rot_noise_ = 1.5 * M_PI / 180.0;  // 旋转权重
 
-        double rk_loop_th_ = 5.2 / 5;  // 回环的RK阈值
+        double rk_loop_th_ = 25.0;  // 6-DoF 回环卡方检验阈值
+        double gicp_max_corr_dist_ = 1.5;
+        double loop_min_overlap_ = 0.50;
+        double loop_max_rmse_ = 0.28;
+        double loop_max_corr_trans_ = 20.0;
+        double loop_max_corr_rot_deg_ = 22.0;
+        double loop_max_rel_dist_ = 25.0;
 
         bool with_height_ = true;
         bool optimize_on_every_keyframe_ = true;
@@ -54,6 +61,7 @@ class LoopClosing {
     /// 向回环中添加一个关键帧
     void AddKF(Keyframe::Ptr kf);
     void WaitUntilIdle() { kf_thread_.WaitUntilIdle(); }
+    void FinalizeOptimization();
 
     /// 如果检测到新地回环并发生了优化，则调用回调
     using LoopClosedCallback = std::function<void()>;
@@ -92,6 +100,7 @@ class LoopClosing {
     std::vector<std::shared_ptr<miao::VertexSE3>> kf_vert_;
     std::vector<std::shared_ptr<miao::EdgeSE3>> edge_loops_;
 
+    std::mutex graph_mtx_;
     LoopClosedCallback loop_cb_;
 };
 
