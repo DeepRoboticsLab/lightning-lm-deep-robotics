@@ -287,7 +287,9 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
             if (!cloud || cloud->empty()) {
                 continue;
             }
-            SE3 T_rel = T_center_inv * all_keyframes_[id]->GetLIOPose();
+            const auto st = all_keyframes_[id]->GetState();
+            const SE3 T_I_L(st.offset_R_lidar_, st.offset_t_lidar_);
+            SE3 T_rel = T_center_inv * all_keyframes_[id]->GetLIOPose() * T_I_L;
             CloudPtr cloud_trans(new PointCloudType);
             pcl::transformPointCloud(*cloud, *cloud_trans, T_rel.matrix());
             *submap += *cloud_trans;
