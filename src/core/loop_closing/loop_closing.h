@@ -34,12 +34,12 @@ class LoopClosing {
 
         /// 图优化权重
         double motion_trans_noise_ = 0.1;               // 位移权重
-        double motion_rot_noise_ = 3.0 * M_PI / 180.0;  // 旋转权重
+        double motion_rot_noise_ = 1.0 * M_PI / 180.0;  // 旋转权重
 
-        double loop_trans_noise_ = 0.2;               // 位移权重
-        double loop_rot_noise_ = 3.0 * M_PI / 180.0;  // 旋转权重
+        double loop_trans_noise_ = 0.15;              // 位移权重
+        double loop_rot_noise_ = 1.5 * M_PI / 180.0;  // 旋转权重
 
-        double rk_loop_th_ = 5.2 / 5;  // 回环的RK阈值
+        double rk_loop_th_ = 4.5;  // Huber robust kernel delta (sqrt chi2 units)
 
         bool with_height_ = true;
         bool optimize_on_every_keyframe_ = true;
@@ -73,6 +73,8 @@ class LoopClosing {
     /// 优化位姿
     void PoseOptimization();
 
+    double ComputeActiveQuadraticChi2() const;
+
     Options options_;
 
     Keyframe::Ptr last_kf_ = nullptr;
@@ -90,6 +92,7 @@ class LoopClosing {
     Mat6d info_loops_ = Mat6d::Identity();   // 回环帧的信息矩阵
 
     std::vector<std::shared_ptr<miao::VertexSE3>> kf_vert_;
+    std::vector<std::shared_ptr<miao::EdgeSE3>> edge_odom_;
     std::vector<std::shared_ptr<miao::EdgeSE3>> edge_loops_;
 
     LoopClosedCallback loop_cb_;
