@@ -32,12 +32,15 @@ class LoopClosing {
         double max_range_ = 30.0;    // 候选帧的最大距离
         double ndt_score_th_ = 0.6;  // ndt位姿分值
 
-        /// 图优化权重
-        double motion_trans_noise_ = 0.1;               // 位移权重
-        double motion_rot_noise_ = 1.0 * M_PI / 180.0;  // 旋转权重
+        /// 图优化权重 (full 6-DoF inertial-LIO covariance: gravity constrains roll/pitch tighter than yaw)
+        double motion_trans_noise_ = 0.08;                 // horizontal odometry translation sigma (m)
+        double motion_trans_z_noise_ = 0.15;               // vertical odometry translation sigma (m)
+        double motion_rp_noise_ = 0.20 * M_PI / 180.0;     // gravity-anchored roll/pitch sigma (rad)
+        double motion_rot_noise_ = 0.75 * M_PI / 180.0;    // yaw odometry sigma (rad)
 
-        double loop_trans_noise_ = 0.15;              // 位移权重
-        double loop_rot_noise_ = 1.5 * M_PI / 180.0;  // 旋转权重
+        double loop_trans_noise_ = 0.15;                   // loop translation sigma (m)
+        double loop_rp_noise_ = 0.8 * M_PI / 180.0;        // loop roll/pitch sigma (rad)
+        double loop_rot_noise_ = 1.5 * M_PI / 180.0;       // loop yaw sigma (rad)
 
         double rk_loop_th_ = 4.5;  // Huber robust kernel delta (sqrt chi2 units)
 
@@ -74,6 +77,7 @@ class LoopClosing {
     void PoseOptimization();
 
     double ComputeActiveQuadraticChi2() const;
+    bool FindConsistentPendingPeer(const LoopCandidate& c, LoopCandidate* matched_peer) const;
 
     Options options_;
 
@@ -82,7 +86,9 @@ class LoopClosing {
     Keyframe::Ptr last_attempt_kf_ = nullptr;
     Keyframe::Ptr cur_kf_ = nullptr;
     std::vector<Keyframe::Ptr> all_keyframes_;
+    std::vector<double> cum_path_len_;
     std::vector<LoopCandidate> candidates_;
+    std::vector<LoopCandidate> pending_loops_;
 
     AsyncMessageProcess<Keyframe::Ptr> kf_thread_;
 

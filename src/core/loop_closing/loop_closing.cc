@@ -32,13 +32,20 @@ namespace lightning {
 namespace {
 
 constexpr int kMaxLoopCandidates = 3;
-constexpr double kMaxLoopEdgeChi2 = 25.0;   // >99.97% of chi2_6
-constexpr double kMaxLoopDeltaJ = 35.0;     // GLRT Schur-complement innovation gate
-constexpr double kMaxTiltDeltaDeg = 15.0;   // gravity-aligned roll/pitch consistency gate
+constexpr double kMaxLoopEdgeChi2 = 25.0;     // >99.97% of chi2_6
+constexpr double kMaxLoopDeltaJ = 12.0;       // GLRT Schur-complement innovation gate
+constexpr double kMaxTiltDeltaDeg = 10.0;     // gravity-aligned roll/pitch consistency gate
 constexpr double kVerifyVoxelSize = 0.25;
-constexpr double kVerifyInlierDist = 0.60;
-constexpr double kMinInlierRatio = 0.45;
-constexpr double kMaxMedianInlierDist = 0.30;
+constexpr double kVerifyInlierDist = 0.50;
+constexpr double kMinInlierRatio = 0.55;
+constexpr double kMaxMedianInlierDist = 0.22;
+constexpr double kMaxAlignedPairDist = 25.0;  // reject non-overlapping aligned pairs > 25 m apart
+constexpr double kSmallCorrTransTh = 1.5;     // <= 1.5 m & <= 5 deg commit directly; larger requires PCM
+constexpr double kSmallCorrRotDegTh = 5.0;
+constexpr double kPcmMaxTransErr = 1.2;       // pairwise cycle consistency threshold
+constexpr double kPcmMaxRotErrDeg = 2.5;
+constexpr int kPcmMinKfSep = 3;
+constexpr int kPcmMaxKfSep = 45;
 constexpr int kNdtNumThreads = 4;
 
 SE3 Matrix4fToSE3(const Mat4f& T_in, bool* ok) {
@@ -78,17 +85,28 @@ void LoopClosing::Init(const std::string yaml_path) {
 
     // EdgeSE3 uses half-angle quaternion error q.vec() ~= 0.5 * theta,
     // so Var(error_rot) = (sigma_rot / 2)^2 => info_rot = 4 / sigma_rot^2.
-    info_motion_.setIdentity();
-    info_motion_.block<3, 3>(0, 0) =
-        Mat3d::Identity() * (1.0 / (options_.motion_trans_noise_ * options_.motion_trans_noise_));
-    info_motion_.block<3, 3>(3, 3) =
-        Mat3d::Identity() * (4.0 / (options_.motion_rot_noise_ * options_.motion_rot_noise_));
+    info_motion_.setZero();
+    const double info_m_xy = 1.0 / (options_.motion_trans_noise_ * options_.motion_trans_noise_);
+    const double info_m_z = 1.0 / (options_.motion_trans_z_noise_ * options_.motion_trans_z_noise_);
+    const double info_m_rp = 4.0 / (options_.motion_rp_noise_ * options_.motion_rp_noise_);
+    const double info_m_yaw = 4.0 / (options_.motion_rot_noise_ * options_.motion_rot_noise_);
+    info_motion_(0, 0) = info_m_xy;
+    info_motion_(1, 1) = info_m_xy;
+    info_motion_(2, 2) = info_m_z;
+    info_motion_(3, 3) = info_m_rp;
+    info_motion_(4, 4) = info_m_rp;
+    info_motion_(5, 5) = info_m_yaw;
 
-    info_loops_.setIdentity();
-    info_loops_.block<3, 3>(0, 0) =
-        Mat3d::Identity() * (1.0 / (options_.loop_trans_noise_ * options_.loop_trans_noise_));
-    info_loops_.block<3, 3>(3, 3) =
-        Mat3d::Identity() * (4.0 / (options_.loop_rot_noise_ * options_.loop_rot_noise_));
+    info_loops_.setZero();
+    const double info_l_t = 1.0 / (options_.loop_trans_noise_ * options_.loop_trans_noise_);
+    const double info_l_rp = 4.0 / (options_.loop_rp_noise_ * options_.loop_rp_noise_);
+    const double info_l_yaw = 4.0 / (options_.loop_rot_noise_ * options_.loop_rot_noise_);
+    info_loops_(0, 0) = info_l_t;
+    info_loops_(1, 1) = info_l_t;
+    info_loops_(2, 2) = info_l_t;
+    info_loops_(3, 3) = info_l_rp;
+    info_loops_(4, 4) = info_l_rp;
+    info_loops_(5, 5) = info_l_yaw;
 
     if (!yaml_path.empty()) {
         YAML_IO yaml(yaml_path);
@@ -133,6 +151,9 @@ void LoopClosing::HandleKF(Keyframe::Ptr kf) {
     if (last_kf_ != nullptr) {
         SE3 delta_lio = last_kf_->GetLIOPose().inverse() * kf->GetLIOPose();
         kf->SetOptPose(last_kf_->GetOptPose() * delta_lio);
+        cum_path_len_.push_back(cum_path_len_.back() + delta_lio.translation().norm());
+    } else {
+        cum_path_len_.push_back(0.0);
     }
 
     cur_kf_ = kf;
@@ -167,6 +188,7 @@ void LoopClosing::DetectLoopCandidates() {
 
     const Vec3d cur_p = cur_kf_->GetOptPose().translation();
     const uint64_t cur_id = cur_kf_->GetID();
+    const double cur_path = cum_path_len_[cur_id];
     const double range_th = options_.max_range_;
 
     struct DistEntry {
@@ -183,9 +205,16 @@ void LoopClosing::DetectLoopCandidates() {
         }
         Vec3d dt = kf->GetOptPose().translation() - cur_p;
         double t2d = dt.head<2>().norm();
-        if (t2d < range_th) {
-            in_range.push_back({t2d, kf_id});
+        if (t2d >= range_th) {
+            continue;
         }
+        // Require genuine loop topology: traversed path must significantly exceed chord length
+        // so straight-road segments (path ~= chord) never trigger spurious self-loops.
+        double path_len = cur_path - cum_path_len_[kf_id];
+        if (path_len < 2.5 * std::max(t2d, 6.0)) {
+            continue;
+        }
+        in_range.push_back({t2d, kf_id});
     }
 
     if (in_range.empty()) {
@@ -204,8 +233,7 @@ void LoopClosing::DetectLoopCandidates() {
         if (static_cast<int>(candidates_.size()) >= kMaxLoopCandidates) {
             break;
         }
-        // If we already have a close revisit (< 15 m), skip redundant far tails (> 35 m).
-        if (!candidates_.empty() && best_dist < 15.0 && entry.t2d > 35.0) {
+        if (!candidates_.empty() && best_dist < 12.0 && entry.t2d > 25.0) {
             break;
         }
         bool suppressed = false;
@@ -269,7 +297,7 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
     auto kf2 = all_keyframes_.at(c.idx2_);
 
     // Build local submaps in each keyframe's own local body frame using local LIO relative poses
-    // to minimize internal drift and keep float32 coordinates well-conditioned.
+    // and exact LiDAR-to-IMU extrinsics.
     const int kf1_id = static_cast<int>(kf1->GetID());
     const int kf2_id = static_cast<int>(kf2->GetID());
     const int max_kf1_neighbor = std::max(kf1_id, kf2_id - std::max(5, options_.closest_id_th_ / 2));
@@ -297,10 +325,9 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
         return submap;
     };
 
-    // Target submap around kf1: [-15, +15], stride 2 (~+-30 m).
-    CloudPtr submap_kf1 = build_local_submap(kf1_id, -15, 15, 2, max_kf1_neighbor);
-    // Causal source submap around kf2: [-5, 0], stride 1 (~10 m), identical online & offline.
-    CloudPtr submap_kf2 = build_local_submap(kf2_id, -5, 0, 1, kf2_id);
+    // Balanced submap sizes: target [-10, +10] stride 2 (~+-20 m), causal source [-6, 0] stride 1 (~12 m).
+    CloudPtr submap_kf1 = build_local_submap(kf1_id, -10, 10, 2, max_kf1_neighbor);
+    CloudPtr submap_kf2 = build_local_submap(kf2_id, -6, 0, 1, kf2_id);
 
     if (submap_kf1->size() < 100 || submap_kf2->size() < 50) {
         return;
@@ -308,6 +335,8 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
 
     // Initialize from optimized relative pose so prior loop closures warm-start future ones.
     const SE3 T_12_init = kf1->GetOptPose().inverse() * kf2->GetOptPose();
+    const double path_len = cum_path_len_[kf2_id] - cum_path_len_[kf1_id];
+    const double max_corr_trans = std::max(3.0, 0.035 * path_len);
 
     CloudPtr tgt_verify = VoxelGrid(submap_kf1, static_cast<float>(kVerifyVoxelSize));
     CloudPtr src_verify = VoxelGrid(submap_kf2, static_cast<float>(kVerifyVoxelSize));
@@ -334,7 +363,22 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
         res.T_12 = T_cand;
         res.score_1m = score_1m;
 
-        // Gravity-aligned tilt consistency (roll/pitch cannot jump wildly in IMU-aided LIO).
+        // Sanity 1: aligned keyframe pair must physically overlap (not > 25 m apart).
+        if (T_cand.translation().head<2>().norm() > kMaxAlignedPairDist) {
+            return res;
+        }
+        // Sanity 2: correction magnitude must remain within plausible LIO drift bound.
+        SE3 corr = T_12_init.inverse() * T_cand;
+        if (corr.translation().norm() > max_corr_trans) {
+            return res;
+        }
+        const double max_corr_rot_deg = std::clamp(5.0 + 0.015 * path_len, 8.0, 18.0);
+        const double corr_rot_deg = corr.so3().log().norm() * 180.0 / M_PI;
+        if (corr_rot_deg > max_corr_rot_deg) {
+            return res;
+        }
+
+        // Sanity 3: gravity-aligned tilt consistency (roll/pitch cannot jump wildly in IMU-aided LIO).
         Vec3d up_pred = (kf1->GetOptPose().so3() * T_cand.so3()) * Vec3d::UnitZ();
         Vec3d up_cur = kf2->GetOptPose().so3() * Vec3d::UnitZ();
         double cos_tilt = std::clamp(up_pred.normalized().dot(up_cur.normalized()), -1.0, 1.0);
@@ -373,8 +417,8 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
         return res;
     };
 
-    auto run_ndt_schedule = [&](const std::vector<double>& res_schedule) -> AlignResult {
-        Mat4f T_cur = T_12_init.matrix().cast<float>();
+    auto run_ndt_schedule = [&](const std::vector<double>& res_schedule, const SE3& T_start) -> AlignResult {
+        Mat4f T_cur = T_start.matrix().cast<float>();
         CloudPtr output(new PointCloudType);
         double score_1m = 0.0;
         bool converged_1m = false;
@@ -388,7 +432,7 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
             ndt.setMaximumIterations(35);
             ndt.setResolution(static_cast<float>(r));
 
-            const float leaf = static_cast<float>(std::clamp(r * 0.15, 0.15, 0.6));
+            const float leaf = static_cast<float>(std::clamp(r * 0.15, 0.15, 0.5));
             CloudPtr tgt = VoxelGrid(submap_kf1, leaf);
             CloudPtr src = VoxelGrid(submap_kf2, leaf);
             if (tgt->size() < 30 || src->size() < 20) {
@@ -423,7 +467,6 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
         }
 
         // Fine 0.5 m NDT polish for sub-decimeter Z / pitch / roll / wall accuracy.
-        // Accept only if it converges cleanly within a tight neighborhood of the 1.0 m solution.
         {
             NDTType ndt_fine;
             ndt_fine.setNumThreads(kNdtNumThreads);
@@ -456,23 +499,76 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
         return evaluate_alignment(T_12, score_1m);
     };
 
-    // Hypothesis 1: direct local fine schedule {2.0, 1.0} + 0.5 m polish.
-    // Preserves wall/corner structure when initial pose is already within a few meters.
-    AlignResult best = run_ndt_schedule({2.0, 1.0});
+    auto is_better_align = [](const AlignResult& cand, const AlignResult& cur) -> bool {
+        if (!cand.valid) return false;
+        if (!cur.valid) return true;
+        if (cand.inlier_ratio > cur.inlier_ratio + 0.05 && cand.median_dist <= cur.median_dist + 0.02) return true;
+        if (cand.score_1m > cur.score_1m * 1.10 && cand.median_dist < cur.median_dist) return true;
+        return false;
+    };
 
-    // Hypothesis 2: coarse-to-fine recovery {6.0, 3.0, 1.5, 1.0} + 0.5 m polish,
-    // triggered only when local fine registration did not achieve a tight lock (e.g., large LIO drift).
+    // Hypothesis 1a: direct local fine schedule {2.0, 1.0} + 0.5 m polish.
+    AlignResult best = run_ndt_schedule({2.0, 1.0}, T_12_init);
+
+    // Hypothesis 1b: vertical Z-drift pre-alignment + fine {2.0, 1.0} + 0.5 m polish.
+    // Bridges multi-meter vertical Z drift without blurring XY/yaw at 5 m coarse resolution.
+    SE3 T_12_z = T_12_init;
+    bool has_z_shift = false;
+    {
+        auto low_z_percentile = [](const CloudPtr& cloud, const Vec2f& center_xy) -> std::pair<bool, double> {
+            std::vector<float> zs;
+            zs.reserve(cloud->size());
+            for (const auto& pt : cloud->points) {
+                if (!pt.getVector3fMap().allFinite()) continue;
+                const float dx = pt.x - center_xy.x();
+                const float dy = pt.y - center_xy.y();
+                if (dx * dx + dy * dy <= 25.0f * 25.0f) {
+                    zs.push_back(pt.z);
+                }
+            }
+            if (zs.size() < 40) return {false, 0.0};
+            size_t idx = zs.size() / 6;  // ~16th percentile (ground/lower surface)
+            std::nth_element(zs.begin(), zs.begin() + idx, zs.end());
+            return {true, static_cast<double>(zs[idx])};
+        };
+
+        CloudPtr src_init_tf(new PointCloudType);
+        pcl::transformPointCloud(*src_verify, *src_init_tf, T_12_init.matrix());
+        auto [ok1, z1] = low_z_percentile(tgt_verify, Vec2f::Zero());
+        auto [ok2, z2] = low_z_percentile(src_init_tf, T_12_init.translation().head<2>().cast<float>());
+        if (ok1 && ok2) {
+            const double dz = z1 - z2;
+            if (std::abs(dz) >= 0.5 && std::abs(dz) <= 12.0) {
+                T_12_z.translation().z() += dz;
+                has_z_shift = true;
+            }
+        }
+    }
+
+    const bool need_z_fine =
+        has_z_shift && (!best.valid || best.inlier_ratio < 0.78 || best.median_dist > 0.15 || best.score_1m < 1.8);
+    if (need_z_fine) {
+        AlignResult z_fine = run_ndt_schedule({2.0, 1.0}, T_12_z);
+        if (is_better_align(z_fine, best)) {
+            best = z_fine;
+        }
+    }
+
+    // Hypothesis 2: coarse-to-fine recovery {5.0, 2.5, 1.0} + 0.5 m polish
+    // only when local fine registrations did not achieve a tight lock.
+    // Always try T_12_init first (robust under large horizontal offset near terrain slopes),
+    // then T_12_z if still not tightly locked.
     const bool need_coarse =
-        !best.valid || best.inlier_ratio < 0.72 || best.median_dist > 0.18 || best.score_1m < 1.5;
+        !best.valid || best.inlier_ratio < 0.72 || best.median_dist > 0.16 || best.score_1m < 1.5;
     if (need_coarse) {
-        AlignResult coarse = run_ndt_schedule({6.0, 3.0, 1.5, 1.0});
-        if (coarse.valid) {
-            const bool coarse_is_better =
-                !best.valid ||
-                (coarse.inlier_ratio > best.inlier_ratio + 0.05 && coarse.median_dist <= best.median_dist + 0.02) ||
-                (coarse.score_1m > best.score_1m * 1.10 && coarse.median_dist < best.median_dist);
-            if (coarse_is_better) {
-                best = coarse;
+        AlignResult coarse = run_ndt_schedule({5.0, 2.5, 1.0}, T_12_init);
+        if (is_better_align(coarse, best)) {
+            best = coarse;
+        }
+        if (has_z_shift && (!best.valid || best.inlier_ratio < 0.72 || best.median_dist > 0.16)) {
+            AlignResult coarse_z = run_ndt_schedule({5.0, 2.5, 1.0}, T_12_z);
+            if (is_better_align(coarse_z, best)) {
+                best = coarse_z;
             }
         }
     }
@@ -491,6 +587,37 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
 
     c.Tij_ = best.T_12;
     c.ndt_score_ = best.score_1m;
+}
+
+bool LoopClosing::FindConsistentPendingPeer(const LoopCandidate& c, LoopCandidate* matched_peer) const {
+    for (auto it = pending_loops_.rbegin(); it != pending_loops_.rend(); ++it) {
+        const auto& p = *it;
+        if (c.idx2_ <= p.idx2_) {
+            continue;
+        }
+        const int64_t d2 = static_cast<int64_t>(c.idx2_) - static_cast<int64_t>(p.idx2_);
+        const int64_t d1 = std::abs(static_cast<int64_t>(c.idx1_) - static_cast<int64_t>(p.idx1_));
+        if (d2 < kPcmMinKfSep || d2 > kPcmMaxKfSep || d1 > kPcmMaxKfSep) {
+            continue;
+        }
+        // Check local SE(3) cycle consistency around (p.idx1 -> c.idx1 -> c.idx2 -> p.idx2 -> p.idx1)
+        // using locally accurate LIO relative odometry.
+        SE3 T_p1_c1 = all_keyframes_.at(p.idx1_)->GetLIOPose().inverse() * all_keyframes_.at(c.idx1_)->GetLIOPose();
+        SE3 T_p2_c2 = all_keyframes_.at(p.idx2_)->GetLIOPose().inverse() * all_keyframes_.at(c.idx2_)->GetLIOPose();
+        SE3 cycle = p.Tij_.inverse() * T_p1_c1 * c.Tij_ * T_p2_c2.inverse();
+        double cyc_t = cycle.translation().norm();
+        double cyc_r_deg = cycle.so3().log().norm() * 180.0 / M_PI;
+        if (cyc_t <= kPcmMaxTransErr && cyc_r_deg <= kPcmMaxRotErrDeg) {
+            if (matched_peer) {
+                *matched_peer = p;
+            }
+            LOG(INFO) << "lc pcm confirmed " << c.idx1_ << "->" << c.idx2_
+                      << " with peer " << p.idx1_ << "->" << p.idx2_
+                      << " (cyc_t=" << cyc_t << "m, cyc_r=" << cyc_r_deg << "deg)";
+            return true;
+        }
+    }
+    return false;
 }
 
 double LoopClosing::ComputeActiveQuadraticChi2() const {
@@ -542,6 +669,15 @@ void LoopClosing::PoseOptimization() {
         optimizer_->AddEdge(e);
     }
 
+    // Prune stale pending candidates outside the PCM window.
+    const uint64_t cur_id = cur_kf_->GetID();
+    pending_loops_.erase(
+        std::remove_if(pending_loops_.begin(), pending_loops_.end(),
+                       [cur_id](const LoopCandidate& p) {
+                           return cur_id > p.idx2_ && (cur_id - p.idx2_) > static_cast<uint64_t>(kPcmMaxKfSep);
+                       }),
+        pending_loops_.end());
+
     if (optimizer_->GetEdges().empty()) {
         return;
     }
@@ -555,68 +691,96 @@ void LoopClosing::PoseOptimization() {
     optimizer_->SetVerbose(false);
     bool updated_poses = false;
 
+    auto try_commit_loop = [&](const LoopCandidate& c) -> bool {
+        const double J_before = ComputeActiveQuadraticChi2();
+        std::vector<SE3> before_solve;
+        before_solve.reserve(kf_vert_.size());
+        for (const auto& vert : kf_vert_) {
+            before_solve.push_back(vert->Estimate());
+        }
+
+        auto e = std::make_shared<miao::EdgeSE3>();
+        e->SetVertex(0, optimizer_->GetVertex(c.idx1_));
+        e->SetVertex(1, optimizer_->GetVertex(c.idx2_));
+        e->SetMeasurement(c.Tij_);
+        e->SetInformation(info_loops_);
+
+        auto rk = std::make_shared<miao::RobustKernelHuber>();
+        rk->SetDelta(options_.rk_loop_th_);
+        e->SetRobustKernel(rk);
+
+        optimizer_->AddEdge(e);
+        edge_loops_.emplace_back(e);
+
+        optimizer_->InitializeOptimization(0);
+        optimizer_->Optimize(50);
+
+        bool finite_poses = true;
+        for (const auto& vert : kf_vert_) {
+            SE3 p = vert->Estimate();
+            if (!p.translation().allFinite() || !p.so3().unit_quaternion().coeffs().allFinite()) {
+                finite_poses = false;
+                break;
+            }
+        }
+
+        e->ComputeError();
+        const double e_chi2 = e->Chi2();
+        const double J_after = ComputeActiveQuadraticChi2();
+        const double delta_J = J_after - J_before;
+
+        const bool reject = !finite_poses || !std::isfinite(e_chi2) || !std::isfinite(delta_J) ||
+                            e_chi2 > kMaxLoopEdgeChi2 || delta_J > kMaxLoopDeltaJ;
+        if (reject) {
+            e->SetLevel(1);
+            for (size_t i = 0; i < kf_vert_.size(); ++i) {
+                kf_vert_[i]->SetEstimate(before_solve[i]);
+            }
+            LOG(INFO) << "lc pgo reject " << c.idx1_ << "->" << c.idx2_
+                      << ": e_chi2=" << e_chi2 << ", delta_J=" << delta_J;
+            return false;
+        }
+        LOG(INFO) << "lc pgo accept " << c.idx1_ << "->" << c.idx2_
+                  << ": e_chi2=" << e_chi2 << ", delta_J=" << delta_J;
+        return true;
+    };
+
     if (candidates_.empty()) {
-        // Only reached when with_height_ is explicitly enabled.
         if (options_.optimize_on_every_keyframe_) {
             optimizer_->InitializeOptimization(0);
             optimizer_->Optimize(50);
             updated_poses = true;
         }
     } else {
-        // Test and commit each verified loop candidate sequentially using GLRT (delta_J)
-        // plus individual chi2 gating so a single conflicting loop cannot bend the odometry chain.
         for (const auto& c : candidates_) {
-            const double J_before = ComputeActiveQuadraticChi2();
-            std::vector<SE3> before_solve;
-            before_solve.reserve(kf_vert_.size());
-            for (const auto& vert : kf_vert_) {
-                before_solve.push_back(vert->Estimate());
-            }
+            SE3 T_cur_rel = kf_vert_.at(c.idx1_)->Estimate().inverse() * kf_vert_.at(c.idx2_)->Estimate();
+            SE3 corr = T_cur_rel.inverse() * c.Tij_;
+            const double corr_t = corr.translation().norm();
+            const double corr_r_deg = corr.so3().log().norm() * 180.0 / M_PI;
 
-            auto e = std::make_shared<miao::EdgeSE3>();
-            e->SetVertex(0, optimizer_->GetVertex(c.idx1_));
-            e->SetVertex(1, optimizer_->GetVertex(c.idx2_));
-            e->SetMeasurement(c.Tij_);
-            e->SetInformation(info_loops_);
-
-            auto rk = std::make_shared<miao::RobustKernelHuber>();
-            rk->SetDelta(options_.rk_loop_th_);
-            e->SetRobustKernel(rk);
-
-            optimizer_->AddEdge(e);
-            edge_loops_.emplace_back(e);
-
-            optimizer_->InitializeOptimization(0);
-            optimizer_->Optimize(50);
-
-            bool finite_poses = true;
-            for (const auto& vert : kf_vert_) {
-                SE3 p = vert->Estimate();
-                if (!p.translation().allFinite() || !p.so3().unit_quaternion().coeffs().allFinite()) {
-                    finite_poses = false;
-                    break;
+            if (corr_t <= kSmallCorrTransTh && corr_r_deg <= kSmallCorrRotDegTh) {
+                if (try_commit_loop(c)) {
+                    updated_poses = true;
+                    last_loop_kf_ = cur_kf_;
                 }
-            }
-
-            e->ComputeError();
-            const double e_chi2 = e->Chi2();
-            const double J_after = ComputeActiveQuadraticChi2();
-            const double delta_J = J_after - J_before;
-
-            const bool reject = !finite_poses || !std::isfinite(e_chi2) || !std::isfinite(delta_J) ||
-                                e_chi2 > kMaxLoopEdgeChi2 || delta_J > kMaxLoopDeltaJ;
-            if (reject) {
-                e->SetLevel(1);
-                for (size_t i = 0; i < kf_vert_.size(); ++i) {
-                    kf_vert_[i]->SetEstimate(before_solve[i]);
-                }
-                LOG(INFO) << "lc pgo reject " << c.idx1_ << "->" << c.idx2_
-                          << ": e_chi2=" << e_chi2 << ", delta_J=" << delta_J;
             } else {
-                updated_poses = true;
-                last_loop_kf_ = cur_kf_;
-                LOG(INFO) << "lc pgo accept " << c.idx1_ << "->" << c.idx2_
-                          << ": e_chi2=" << e_chi2 << ", delta_J=" << delta_J;
+                // Large correction: require pairwise consistency with an earlier verified candidate
+                // before introducing it into the pose graph so one-off false loops cannot warp the map.
+                LoopCandidate peer;
+                if (FindConsistentPendingPeer(c, &peer)) {
+                    bool ok_cur = try_commit_loop(c);
+                    if (ok_cur) {
+                        updated_poses = true;
+                        last_loop_kf_ = cur_kf_;
+                        // Also try committing its consistent peer for extra geometric rigidity.
+                        try_commit_loop(peer);
+                        pending_loops_.clear();
+                    }
+                } else {
+                    pending_loops_.push_back(c);
+                    LOG(INFO) << "lc pending (awaiting PCM peer) " << c.idx1_ << "->" << c.idx2_
+                              << ": corr_t=" << corr_t << "m, corr_r=" << corr_r_deg << "deg";
+                }
             }
         }
     }
