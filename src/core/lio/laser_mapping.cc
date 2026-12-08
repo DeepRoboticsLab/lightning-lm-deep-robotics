@@ -382,21 +382,29 @@ void LaserMapping::ProcessPointCloud2(const sensor_msgs::msg::PointCloud2::Share
     Timer::Evaluate(
         [&, this]() {
             scan_count_++;
+            CloudPtr cloud(new PointCloudType());
+            preprocess_->Process(msg, cloud);
+
             double timestamp = ToSec(msg->header.stamp);
-            if (timestamp < last_timestamp_lidar_) {
-                LOG(ERROR) << "lidar loop back, dt: " << timestamp - last_timestamp_lidar_;
+            double scan_end = timestamp;
+            if (preprocess_->HasScanTimeRange()) {
+                timestamp = preprocess_->LastScanBeginTime();
+                scan_end = preprocess_->LastScanEndTime();
+            } else if (!cloud->points.empty()) {
+                scan_end = timestamp + cloud->points.back().timestamp / 1000.0;
+            }
+
+            if (scan_end < last_timestamp_lidar_) {
+                LOG(WARNING) << "lidar loop back, dt: " << scan_end - last_timestamp_lidar_;
                 return;
             }
 
             LOG(INFO) << "get cloud at " << std::setprecision(14) << timestamp
                       << ", latest imu: " << last_timestamp_imu_;
 
-            CloudPtr cloud(new PointCloudType());
-            preprocess_->Process(msg, cloud);
-
             lidar_buffer_.push_back(cloud);
             time_buffer_.push_back(timestamp);
-            last_timestamp_lidar_ = timestamp;
+            last_timestamp_lidar_ = scan_end;
         },
         "Preprocess (Standard)");
 }
