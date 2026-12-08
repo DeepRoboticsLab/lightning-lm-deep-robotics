@@ -466,13 +466,23 @@ bool LaserMapping::SyncPackages() {
         if (measures_.scan_->points.size() <= 1) {
             LOG(WARNING) << "Too few input point cloud!";
             lidar_end_time_ = measures_.lidar_begin_time_ + lidar_mean_scantime_;
-        } else if (measures_.scan_->points.back().timestamp / double(1000) < 0.5 * lidar_mean_scantime_) {
-            lidar_end_time_ = measures_.lidar_begin_time_ + lidar_mean_scantime_;
         } else {
-            scan_num_++;
-            lidar_end_time_ = measures_.lidar_begin_time_ + measures_.scan_->points.back().timestamp / double(1000);
-            lidar_mean_scantime_ +=
-                (measures_.scan_->points.back().timestamp / double(1000) - lidar_mean_scantime_) / scan_num_;
+            double max_pt_offset_s = -1.0;
+            for (const auto &pt : measures_.scan_->points) {
+                const double off_s = pt.timestamp * 1e-3;
+                if (std::isfinite(off_s) && off_s <= 1.0 && off_s > max_pt_offset_s) {
+                    max_pt_offset_s = off_s;
+                }
+            }
+            if (max_pt_offset_s < 0.5 * lidar_mean_scantime_) {
+                lidar_end_time_ = measures_.lidar_begin_time_ + lidar_mean_scantime_;
+            } else {
+                lidar_end_time_ = measures_.lidar_begin_time_ + max_pt_offset_s;
+                if (max_pt_offset_s <= 0.25) {
+                    scan_num_++;
+                    lidar_mean_scantime_ += (max_pt_offset_s - lidar_mean_scantime_) / scan_num_;
+                }
+            }
         }
 
         lo::lidar_time_interval = lidar_mean_scantime_;
