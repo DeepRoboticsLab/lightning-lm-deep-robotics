@@ -1,3 +1,6 @@
+#include <algorithm>
+#include <cmath>
+#include <limits>
 #include "pointcloud_preprocess.h"
 #include <execution>
 
@@ -83,35 +86,67 @@ void PointCloudPreprocess::Process(const livox_ros_driver2::msg::CustomMsg::Shar
 void PointCloudPreprocess::RoboSenseHandler(const sensor_msgs::msg::PointCloud2::SharedPtr &msg) {
     cloud_out_.clear();
     cloud_full_.clear();
+    has_valid_scan_span_ = false;
 
     pcl::PointCloud<PointType> pl_orig;
     pcl::fromROSMsg(*msg, pl_orig);
-    int plsize = pl_orig.size();
-    cloud_out_.reserve(plsize);
+    size_t plsize = pl_orig.size();
+    cloud_out_.reserve(plsize / std::max(1, point_filter_num_) + 1);
 
-    double head_time = msg->header.stamp.sec + msg->header.stamp.nanosec / 1e9;
+    const double head_time = msg->header.stamp.sec + msg->header.stamp.nanosec / 1e9;
+    const double blind_sq = blind_ * blind_;
 
-    for (int i = 0; i < pl_orig.points.size(); i++) {
-        if (i % point_filter_num_ != 0) {
+    double min_abs_t = std::numeric_limits<double>::infinity();
+    double max_abs_t = -std::numeric_limits<double>::infinity();
+    bool has_abs_ts = false;
+
+    for (size_t i = 0; i < plsize; i++) {
+        if (static_cast<int>(i) % point_filter_num_ != 0) {
             continue;
         }
-
-        double range = pl_orig.points[i].x * pl_orig.points[i].x + pl_orig.points[i].y * pl_orig.points[i].y +
-                       pl_orig.points[i].z * pl_orig.points[i].z;
-
-        if (range < (blind_ * blind_)) {
+        const auto &pt = pl_orig.points[i];
+        if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z)) {
+            continue;
+        }
+        double range = static_cast<double>(pt.x) * pt.x + static_cast<double>(pt.y) * pt.y +
+                       static_cast<double>(pt.z) * pt.z;
+        if (range < blind_sq) {
             continue;
         }
 
         PointType added_pt;
-        added_pt.x = pl_orig.points[i].x;
-        added_pt.y = pl_orig.points[i].y;
-        added_pt.z = pl_orig.points[i].z;
-        added_pt.intensity = pl_orig.points[i].intensity;
+        added_pt.x = pt.x;
+        added_pt.y = pt.y;
+        added_pt.z = pt.z;
+        added_pt.intensity = pt.intensity;
 
-        added_pt.timestamp = (pl_orig.points[i].timestamp - head_time) * 1e3;  //  / 1e6;  // curvature unit: ms
+        if (std::isfinite(pt.timestamp) && std::abs(pt.timestamp - head_time) < 10.0) {
+            has_abs_ts = true;
+            if (pt.timestamp < min_abs_t) min_abs_t = pt.timestamp;
+            if (pt.timestamp > max_abs_t) max_abs_t = pt.timestamp;
+            added_pt.timestamp = pt.timestamp;
+        } else {
+            added_pt.timestamp = head_time;
+        }
 
         cloud_out_.points.push_back(added_pt);
+    }
+
+    if (has_abs_ts && !cloud_out_.empty()) {
+        last_scan_begin_time_ = min_abs_t;
+        last_scan_end_time_ = max_abs_t;
+        has_valid_scan_span_ = true;
+        for (auto &pt : cloud_out_.points) {
+            pt.timestamp = (pt.timestamp - last_scan_begin_time_) * 1e3;
+        }
+        std::sort(cloud_out_.points.begin(), cloud_out_.points.end(),
+                  [](const PointType &a, const PointType &b) { return a.timestamp < b.timestamp; });
+    } else {
+        last_scan_begin_time_ = head_time;
+        last_scan_end_time_ = head_time;
+        for (auto &pt : cloud_out_.points) {
+            pt.timestamp = 0.0;
+        }
     }
 
     cloud_out_.width = cloud_out_.size();
