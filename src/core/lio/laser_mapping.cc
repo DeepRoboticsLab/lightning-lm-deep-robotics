@@ -201,6 +201,7 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
 
     /// IMU process, kf prediction, undistortion
     const bool imu_was_initialized = p_imu_->IsIMUInited();
+    p_imu_->SetUsePhysicalMemsBounds(has_real_point_timestamps_.load());
     p_imu_->Process(measures_, kf_, scan_undistort_);
 
     if (scan_undistort_->empty() || (scan_undistort_ == nullptr)) {
@@ -281,7 +282,18 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
 
             auto old_state = kf_.GetX();
 
-            kf_.Update(ESKF::ObsType::LIDAR, 1e-3);
+            double dt_scan = 0.1;
+            if (last_update_lidar_end_time_ > 0.0) {
+                dt_scan = std::clamp(measures_.lidar_end_time_ - last_update_lidar_end_time_, 0.05, 0.5);
+            }
+            last_update_lidar_end_time_ = measures_.lidar_end_time_;
+            // Use spatially-correlated LiDAR observation variance when hardware per-point timestamps
+            // provide exact continuous-time deskew; fall back to responsive point-level variance when
+            // deskew relies on synthetic azimuth-estimated timestamps.
+            const double base_lidar_obs_cov =
+                kf_.ConstantVelocity() ? 0.005 : (has_real_point_timestamps_.load() ? 0.08 : 0.001);
+            const double lidar_obs_cov = base_lidar_obs_cov * (0.1 / dt_scan);
+            kf_.Update(ESKF::ObsType::LIDAR, lidar_obs_cov);
             state_point_ = kf_.GetX();
 
             if (keep_first_imu_estimation_ && all_keyframes_.size() < 5 &&
@@ -382,21 +394,58 @@ void LaserMapping::ProcessPointCloud2(const sensor_msgs::msg::PointCloud2::Share
     Timer::Evaluate(
         [&, this]() {
             scan_count_++;
-            double timestamp = ToSec(msg->header.stamp);
-            if (timestamp < last_timestamp_lidar_) {
-                LOG(ERROR) << "lidar loop back, dt: " << timestamp - last_timestamp_lidar_;
-                return;
-            }
-
-            LOG(INFO) << "get cloud at " << std::setprecision(14) << timestamp
-                      << ", latest imu: " << last_timestamp_imu_;
+            const double raw_timestamp = ToSec(msg->header.stamp);
 
             CloudPtr cloud(new PointCloudType());
             preprocess_->Process(msg, cloud);
 
+            double min_rel_s = std::numeric_limits<double>::infinity();
+            double max_rel_s = -std::numeric_limits<double>::infinity();
+            for (const auto &pt : cloud->points) {
+                const double off_s = pt.timestamp * 1e-3;
+                if (std::isfinite(off_s) && off_s >= -1.0 && off_s <= 1.0) {
+                    if (off_s < min_rel_s) min_rel_s = off_s;
+                    if (off_s > max_rel_s) max_rel_s = off_s;
+                }
+            }
+            has_real_point_timestamps_.store(preprocess_->HasRealPointTimestamps());
+            const bool has_valid_span =
+                preprocess_->HasRealPointTimestamps() &&
+                std::isfinite(min_rel_s) && std::isfinite(max_rel_s) &&
+                (max_rel_s - min_rel_s) >= 0.005 && (max_rel_s - min_rel_s) <= 0.5;
+            const double abs_min = has_valid_span ? (raw_timestamp + min_rel_s) : raw_timestamp;
+            const double abs_end = has_valid_span ? (raw_timestamp + max_rel_s) : -1.0;
+
+            double scan_base_t = raw_timestamp;
+            double scan_end_t = -1.0;
+            if (has_valid_span) {
+                // Check monotonicity against the true physical scan end time so lagged dual-LiDAR
+                // merges and end-stamped headers are handled cleanly without dropping valid scans.
+                if (last_lidar_end_received_ > 0.0 && abs_end <= last_lidar_end_received_ + 1e-4) {
+                    LOG(WARNING) << "Discard out-of-order LiDAR scan, end dt: " << abs_end - last_lidar_end_received_;
+                    return;
+                }
+                scan_base_t = abs_min;
+                scan_end_t = abs_end;
+                const double shift_ms = -min_rel_s * 1e3;
+                for (auto &pt : cloud->points) {
+                    pt.timestamp += shift_ms;
+                }
+                last_lidar_end_received_ = abs_end;
+            } else {
+                if (raw_timestamp < last_timestamp_lidar_) {
+                    LOG(WARNING) << "Discard out-of-order LiDAR scan, dt: " << raw_timestamp - last_timestamp_lidar_;
+                    return;
+                }
+            }
+
+            LOG(INFO) << "get cloud at " << std::setprecision(14) << scan_base_t
+                      << ", latest imu: " << last_timestamp_imu_;
+
             lidar_buffer_.push_back(cloud);
-            time_buffer_.push_back(timestamp);
-            last_timestamp_lidar_ = timestamp;
+            time_buffer_.push_back(scan_base_t);
+            end_time_buffer_.push_back(scan_end_t);
+            last_timestamp_lidar_ = std::max(last_timestamp_lidar_, scan_base_t);
         },
         "Preprocess (Standard)");
 }
@@ -418,8 +467,10 @@ void LaserMapping::ProcessPointCloud2(const livox_ros_driver2::msg::CustomMsg::S
             CloudPtr cloud(new PointCloudType());
             preprocess_->Process(msg, cloud);
 
+            has_real_point_timestamps_.store(preprocess_->HasRealPointTimestamps());
             lidar_buffer_.push_back(cloud);
             time_buffer_.push_back(timestamp);
+            end_time_buffer_.push_back(-1.0);
             last_timestamp_lidar_ = timestamp;
         },
         "Preprocess (Standard)");
@@ -439,8 +490,10 @@ void LaserMapping::ProcessPointCloud2(CloudPtr cloud) {
                 return;
             }
 
+            has_real_point_timestamps_.store(false);
             lidar_buffer_.push_back(cloud);
             time_buffer_.push_back(timestamp);
+            end_time_buffer_.push_back(-1.0);
             last_timestamp_lidar_ = timestamp;
         },
         "Preprocess (Standard)");
@@ -451,6 +504,7 @@ bool LaserMapping::SyncPackages() {
     while (lidar_buffer_.size() > 32) {
         lidar_buffer_.pop_front();
         time_buffer_.pop_front();
+        if (!end_time_buffer_.empty()) end_time_buffer_.pop_front();
         lidar_pushed_ = false;
         LOG(ERROR) << "LiDAR synchronization queue overflow: check IMU input and timestamps";
     }
@@ -463,7 +517,15 @@ bool LaserMapping::SyncPackages() {
         measures_.scan_ = lidar_buffer_.front();
         measures_.lidar_begin_time_ = time_buffer_.front();
 
-        if (measures_.scan_->points.size() <= 1) {
+        const double explicit_end_t = (!end_time_buffer_.empty()) ? end_time_buffer_.front() : -1.0;
+        if (explicit_end_t > measures_.lidar_begin_time_) {
+            lidar_end_time_ = explicit_end_t;
+            const double span_s = lidar_end_time_ - measures_.lidar_begin_time_;
+            if (span_s >= 0.02 && span_s <= 0.25) {
+                scan_num_++;
+                lidar_mean_scantime_ += (span_s - lidar_mean_scantime_) / scan_num_;
+            }
+        } else if (measures_.scan_->points.size() <= 1) {
             LOG(WARNING) << "Too few input point cloud!";
             lidar_end_time_ = measures_.lidar_begin_time_ + lidar_mean_scantime_;
         } else {
@@ -511,6 +573,7 @@ bool LaserMapping::SyncPackages() {
 
     lidar_buffer_.pop_front();
     time_buffer_.pop_front();
+    if (!end_time_buffer_.empty()) end_time_buffer_.pop_front();
     lidar_pushed_ = false;
 
     // LOG(INFO) << "sync: " << std::setprecision(14) << measures_.lidar_begin_time_ << ", " <<
@@ -693,26 +756,15 @@ void LaserMapping::ObsModel(NavState &s, ESKF::CustomObservationModel &obs) {
                         0.0, 0.0, 0.0, 0.0;
                 }
 
-                /// 增加了cauchy's robust kernel
-                float res = -corr_pts_[i][3];
-                float rho, drho;
+                // Huber IRLS weighting: exact unit weight for clean surface inliers (|r| <= delta),
+                // smooth down-weighting for dynamic objects and foliage outliers (|r| > delta).
+                const float res = -corr_pts_[i][3];
+                const float abs_res = std::abs(res);
+                constexpr float kHuberDelta = 0.25f;
+                const float sqrt_w = (abs_res > kHuberDelta) ? std::sqrt(kHuberDelta / abs_res) : 1.0f;
 
-                const float delta = 2.0;
-                const float dsqr = delta * delta;
-                const float dsqr_inv = 1.0 / dsqr;
-
-                if (res >= 0) {
-                    rho = dsqr * std::log(1 + res * dsqr_inv);
-                    drho = 1.0 / (1 + res * dsqr_inv);
-                } else {
-                    rho = -dsqr * std::log(1 - res * dsqr_inv);
-                    drho = 1.0 / (1 - res * dsqr_inv);
-                }
-
-                obs.residual_(i) = rho;
-                obs.h_x_.block<1, 12>(i, 0) = obs.h_x_.block<1, 12>(i, 0).eval() * drho;
-
-                // obs.residual_(i) = res;
+                obs.residual_(i) = res * sqrt_w;
+                obs.h_x_.block<1, 12>(i, 0) = obs.h_x_.block<1, 12>(i, 0).eval() * sqrt_w;
             });
         },
         "    ObsModel (IEKF Build Jacobian)");

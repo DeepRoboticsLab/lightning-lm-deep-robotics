@@ -26,9 +26,9 @@ class IMUFilter {
    private:
     struct Config {
         int median_window_size = 5;     // Rolling window for spike MAD estimate
-        double rate_limit = 500.0;      // Physical angular-acceleration spike guard (rad/s^2)
-        double max_gyro_abs = 25.0;     // Physical angular-rate bound (rad/s, > 1400 deg/s)
-        double spike_threshold = 10.0;  // MAD multiplier for isolated spike rejection
+        double rate_limit = 2500.0;     // Physical angular-acceleration glitch guard (rad/s^2)
+        double max_gyro_abs = 35.0;     // Physical MEMS full-scale bound (~2000 deg/s)
+        double spike_threshold = 15.0;  // MAD multiplier for isolated telemetry spike rejection
         double min_mad_floor = 0.25;    // Floor (rad/s) so quiet-to-turn transitions never trigger
     } config_;
 

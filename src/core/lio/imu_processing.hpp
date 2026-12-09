@@ -41,6 +41,8 @@ class ImuProcess {
     bool IsIMUInited() const { return imu_need_init_ == false; }
     void SetUseIMUFilter(bool enabled) { use_imu_filter_ = enabled; }
     bool UseIMUFilter() const { return use_imu_filter_; }
+    void SetUsePhysicalMemsBounds(bool enabled) { use_physical_mems_bounds_ = enabled; }
+    bool UsePhysicalMemsBounds() const { return use_physical_mems_bounds_; }
 
     double GetMeanAccNorm() const { return mean_acc_.norm(); }
 
@@ -83,6 +85,7 @@ class ImuProcess {
     bool imu_need_init_ = true;
 
     bool use_imu_filter_ = true;
+    bool use_physical_mems_bounds_ = false;
     IMUFilter filter_;
 };
 
@@ -116,6 +119,7 @@ inline void ImuProcess::Reset() {
     has_last_pred_ = false;
     last_lidar_end_time_ = 0.0;
     filter_.Reset();
+    use_physical_mems_bounds_ = false;
     last_imu_.reset(new lightning::IMU());
     cur_pcl_un_.reset(new PointCloudType());
 }
@@ -266,10 +270,17 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
             break;
         }
 
-        Q_.block<3, 3>(0, 0).diagonal() = cov_gyr_;
+        // When hardware per-point timestamps enable exact continuous-time deskew, bound legacy
+        // uncalibrated YAML gyro/bias noise placeholders to physically realistic MEMS noise floors
+        // while preserving any tighter user-calibrated YAML values and leaving accelerometer noise untouched.
+        // For synthetic-timestamp streams without hardware per-point times, retain YAML covariances.
+        const Vec3d eff_cov_gyr = use_physical_mems_bounds_ ? cov_gyr_.cwiseMin(0.001) : cov_gyr_;
+        const Vec3d eff_cov_bg = use_physical_mems_bounds_ ? cov_bias_gyr_.cwiseMin(1e-6) : cov_bias_gyr_;
+        const Vec3d eff_cov_ba = use_physical_mems_bounds_ ? cov_bias_acc_.cwiseMin(1e-5) : cov_bias_acc_;
+        Q_.block<3, 3>(0, 0).diagonal() = eff_cov_gyr;
         Q_.block<3, 3>(3, 3).diagonal() = cov_acc_;
-        Q_.block<3, 3>(6, 6).diagonal() = cov_bias_gyr_;
-        Q_.block<3, 3>(9, 9).diagonal() = cov_bias_acc_;
+        Q_.block<3, 3>(6, 6).diagonal() = eff_cov_bg;
+        Q_.block<3, 3>(9, 9).diagonal() = eff_cov_ba;
 
         if (dt > 0.1) {
             LOG(WARNING) << "subdividing large IMU gap dt: " << dt;

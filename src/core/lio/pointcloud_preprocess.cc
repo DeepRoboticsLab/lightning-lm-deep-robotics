@@ -30,6 +30,7 @@ void PointCloudPreprocess::Process(const sensor_msgs::msg::PointCloud2 ::SharedP
 
 void PointCloudPreprocess::Process(const livox_ros_driver2::msg::CustomMsg::SharedPtr &msg,
                                    PointCloudType::Ptr &pcl_out) {
+    has_real_point_timestamps_ = true;
     cloud_out_.clear();
     cloud_full_.clear();
 
@@ -56,12 +57,12 @@ void PointCloudPreprocess::Process(const livox_ros_driver2::msg::CustomMsg::Shar
                 // use curvature as time of each laser points, curvature unit: ms
                 cloud_full_[i].timestamp = msg->points[i].offset_time / double(1000000);
 
-                if ((abs(cloud_full_[i].x - cloud_full_[i - 1].x) > 1e-7) ||
-                    (abs(cloud_full_[i].y - cloud_full_[i - 1].y) > 1e-7) ||
-                    (abs(cloud_full_[i].z - cloud_full_[i - 1].z) > 1e-7) &&
-                        (cloud_full_[i].x * cloud_full_[i].x + cloud_full_[i].y * cloud_full_[i].y +
-                             cloud_full_[i].z * cloud_full_[i].z >
-                         (blind_ * blind_))) {
+                if (((abs(cloud_full_[i].x - cloud_full_[i - 1].x) > 1e-7) ||
+                     (abs(cloud_full_[i].y - cloud_full_[i - 1].y) > 1e-7) ||
+                     (abs(cloud_full_[i].z - cloud_full_[i - 1].z) > 1e-7)) &&
+                    (cloud_full_[i].x * cloud_full_[i].x + cloud_full_[i].y * cloud_full_[i].y +
+                         cloud_full_[i].z * cloud_full_[i].z >
+                     (blind_ * blind_))) {
                     is_valid_pt[i] = 1;
                 }
             }
@@ -81,6 +82,7 @@ void PointCloudPreprocess::Process(const livox_ros_driver2::msg::CustomMsg::Shar
 }
 
 void PointCloudPreprocess::RoboSenseHandler(const sensor_msgs::msg::PointCloud2::SharedPtr &msg) {
+    has_real_point_timestamps_ = true;
     cloud_out_.clear();
     cloud_full_.clear();
 
@@ -96,8 +98,13 @@ void PointCloudPreprocess::RoboSenseHandler(const sensor_msgs::msg::PointCloud2:
             continue;
         }
 
-        double range = pl_orig.points[i].x * pl_orig.points[i].x + pl_orig.points[i].y * pl_orig.points[i].y +
-                       pl_orig.points[i].z * pl_orig.points[i].z;
+        const auto &src_pt = pl_orig.points[i];
+        if (!std::isfinite(src_pt.x) || !std::isfinite(src_pt.y) || !std::isfinite(src_pt.z) ||
+            !std::isfinite(src_pt.timestamp)) {
+            continue;
+        }
+
+        double range = src_pt.x * src_pt.x + src_pt.y * src_pt.y + src_pt.z * src_pt.z;
 
         if (range < (blind_ * blind_)) {
             continue;
@@ -120,12 +127,16 @@ void PointCloudPreprocess::RoboSenseHandler(const sensor_msgs::msg::PointCloud2:
 }
 
 void PointCloudPreprocess::VelodyneHandler(const sensor_msgs::msg::PointCloud2::SharedPtr &msg) {
+    has_real_point_timestamps_ = false;
     cloud_out_.clear();
     cloud_full_.clear();
 
     pcl::PointCloud<velodyne_ros::Point> pl_orig;
     pcl::fromROSMsg(*msg, pl_orig);
     int plsize = pl_orig.points.size();
+    if (plsize <= 0) {
+        return;
+    }
     cloud_out_.reserve(plsize);
 
     /*** These variables only works when no point timestamps given ***/
@@ -150,8 +161,13 @@ void PointCloudPreprocess::VelodyneHandler(const sensor_msgs::msg::PointCloud2::
             }
         }
     }
+    has_real_point_timestamps_ = given_offset_time_;
 
     for (int i = 0; i < plsize; i++) {
+        if (!std::isfinite(pl_orig.points[i].x) || !std::isfinite(pl_orig.points[i].y) ||
+            !std::isfinite(pl_orig.points[i].z)) {
+            continue;
+        }
         PointType added_pt;
 
         added_pt.x = pl_orig.points[i].x;
@@ -162,6 +178,9 @@ void PointCloudPreprocess::VelodyneHandler(const sensor_msgs::msg::PointCloud2::
 
         if (!given_offset_time_) {
             int layer = pl_orig.points[i].ring;
+            if (layer < 0 || layer >= num_scans_) {
+                continue;
+            }
             double yaw_angle = atan2(added_pt.y, added_pt.x) * 57.2957;
 
             if (is_first[layer]) {
