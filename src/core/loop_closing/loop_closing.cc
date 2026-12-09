@@ -178,11 +178,13 @@ void LoopClosing::HandleKF(Keyframe::Ptr kf) {
 void LoopClosing::DetectLoopCandidates() {
     candidates_.clear();
 
-    if (last_loop_kf_ && int(cur_kf_->GetID() - last_loop_kf_->GetID()) <= options_.loop_kf_gap_) {
+    const int effective_loop_gap = std::min(options_.loop_kf_gap_, 5);
+    if (last_loop_kf_ && int(cur_kf_->GetID() - last_loop_kf_->GetID()) <= effective_loop_gap) {
         LOG(INFO) << "skip because last loop kf: " << last_loop_kf_->GetID();
         return;
     }
-    if (last_attempt_kf_ && int(cur_kf_->GetID() - last_attempt_kf_->GetID()) < options_.loop_retry_kf_gap_) {
+    const int effective_retry_gap = std::min(options_.loop_retry_kf_gap_, 3);
+    if (last_attempt_kf_ && int(cur_kf_->GetID() - last_attempt_kf_->GetID()) < effective_retry_gap) {
         return;
     }
 
@@ -233,7 +235,7 @@ void LoopClosing::DetectLoopCandidates() {
         if (static_cast<int>(candidates_.size()) >= kMaxLoopCandidates) {
             break;
         }
-        if (!candidates_.empty() && best_dist < 12.0 && entry.t2d > 25.0) {
+        if (!candidates_.empty() && best_dist < 10.0 && entry.t2d > 20.0) {
             break;
         }
         bool suppressed = false;
@@ -417,6 +419,12 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
         return res;
     };
 
+    CloudPtr submap_kf1_base = VoxelGrid(submap_kf1, 0.15f);
+    CloudPtr submap_kf2_base = VoxelGrid(submap_kf2, 0.15f);
+    if (submap_kf1_base->size() < 30 || submap_kf2_base->size() < 20) {
+        return;
+    }
+
     auto run_ndt_schedule = [&](const std::vector<double>& res_schedule, const SE3& T_start) -> AlignResult {
         Mat4f T_cur = T_start.matrix().cast<float>();
         CloudPtr output(new PointCloudType);
@@ -433,8 +441,8 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
             ndt.setResolution(static_cast<float>(r));
 
             const float leaf = static_cast<float>(std::clamp(r * 0.15, 0.15, 0.5));
-            CloudPtr tgt = VoxelGrid(submap_kf1, leaf);
-            CloudPtr src = VoxelGrid(submap_kf2, leaf);
+            CloudPtr tgt = (leaf <= 0.16f) ? submap_kf1_base : VoxelGrid(submap_kf1_base, leaf);
+            CloudPtr src = (leaf <= 0.16f) ? submap_kf2_base : VoxelGrid(submap_kf2_base, leaf);
             if (tgt->size() < 30 || src->size() < 20) {
                 return AlignResult();
             }
@@ -476,8 +484,8 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
             ndt_fine.setMaximumIterations(30);
             ndt_fine.setResolution(0.5f);
 
-            CloudPtr tgt_fine = VoxelGrid(submap_kf1, 0.15f);
-            CloudPtr src_fine = VoxelGrid(submap_kf2, 0.15f);
+            CloudPtr tgt_fine = submap_kf1_base;
+            CloudPtr src_fine = submap_kf2_base;
             if (tgt_fine->size() >= 50 && src_fine->size() >= 30) {
                 ndt_fine.AddTarget(tgt_fine);
                 ndt_fine.ComputeTargetGrids();
@@ -587,6 +595,7 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
 
     c.Tij_ = best.T_12;
     c.ndt_score_ = best.score_1m;
+    c.overlap_ = best.inlier_ratio;
 }
 
 bool LoopClosing::FindConsistentPendingPeer(const LoopCandidate& c, LoopCandidate* matched_peer) const {
@@ -764,8 +773,16 @@ void LoopClosing::PoseOptimization() {
                     last_loop_kf_ = cur_kf_;
                 }
             } else {
-                // Large correction: require pairwise consistency with an earlier verified candidate
-                // before introducing it into the pose graph so one-off false loops cannot warp the map.
+                // Large correction: require stronger geometric overlap and score in addition to
+                // pairwise consistency so low-overlap parallel-corridor aliases cannot poison the graph.
+                const double min_overlap = (corr_r_deg > 6.0) ? 0.72 : 0.62;
+                constexpr double kLargeCorrMinScore = 1.5;
+                if (c.overlap_ < min_overlap || c.ndt_score_ < kLargeCorrMinScore) {
+                    LOG(INFO) << "lc reject large-corr low-overlap " << c.idx1_ << "->" << c.idx2_
+                              << ": overlap=" << c.overlap_ << ", score=" << c.ndt_score_
+                              << ", corr_t=" << corr_t << "m, corr_r=" << corr_r_deg << "deg";
+                    continue;
+                }
                 LoopCandidate peer;
                 if (FindConsistentPendingPeer(c, &peer)) {
                     bool ok_cur = try_commit_loop(c);
