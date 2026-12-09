@@ -383,20 +383,60 @@ void LaserMapping::ProcessPointCloud2(const sensor_msgs::msg::PointCloud2::Share
         [&, this]() {
             scan_count_++;
             double timestamp = ToSec(msg->header.stamp);
-            if (timestamp < last_timestamp_lidar_) {
-                LOG(ERROR) << "lidar loop back, dt: " << timestamp - last_timestamp_lidar_;
+
+            CloudPtr cloud(new PointCloudType());
+            preprocess_->Process(msg, cloud);
+
+            double scan_end = timestamp;
+            if (preprocess_->GetLidarType() == LidarType::ROBOSENSE && preprocess_->HasValidScanSpan()) {
+                timestamp = preprocess_->LastScanBeginTime();
+                scan_end = preprocess_->LastScanEndTime();
+
+                if (last_scan_end_time_seen_ > 0.0 && scan_end <= last_scan_end_time_seen_ + 1e-4) {
+                    LOG(ERROR) << "lidar loop back, dt: " << scan_end - last_scan_end_time_seen_;
+                    return;
+                }
+
+                if (last_timestamp_lidar_ > 0.0 && timestamp < last_timestamp_lidar_) {
+                    const double cut_abs = std::max(last_timestamp_lidar_, last_scan_end_time_seen_ - 0.005);
+                    const double cut_ms = (cut_abs - timestamp) * 1e3;
+                    auto first_keep = std::lower_bound(
+                        cloud->points.begin(), cloud->points.end(), cut_ms,
+                        [](const PointType &p, double t_ms) { return p.timestamp < t_ms; });
+                    if (first_keep == cloud->points.end()) {
+                        LOG(ERROR) << "lidar loop back, dt: " << timestamp - last_timestamp_lidar_;
+                        return;
+                    }
+                    const double shift_ms = first_keep->timestamp;
+                    PointCloudType trimmed;
+                    trimmed.points.assign(first_keep, cloud->points.end());
+                    for (auto &pt : trimmed.points) {
+                        pt.timestamp -= shift_ms;
+                    }
+                    trimmed.width = trimmed.points.size();
+                    trimmed.height = 1;
+                    trimmed.is_dense = false;
+                    *cloud = std::move(trimmed);
+                    timestamp += shift_ms * 1e-3;
+                }
+            } else {
+                if (timestamp < last_timestamp_lidar_) {
+                    LOG(ERROR) << "lidar loop back, dt: " << timestamp - last_timestamp_lidar_;
+                    return;
+                }
+            }
+
+            if (cloud->empty()) {
                 return;
             }
 
             LOG(INFO) << "get cloud at " << std::setprecision(14) << timestamp
                       << ", latest imu: " << last_timestamp_imu_;
 
-            CloudPtr cloud(new PointCloudType());
-            preprocess_->Process(msg, cloud);
-
             lidar_buffer_.push_back(cloud);
             time_buffer_.push_back(timestamp);
             last_timestamp_lidar_ = timestamp;
+            last_scan_end_time_seen_ = std::max(last_scan_end_time_seen_, scan_end);
         },
         "Preprocess (Standard)");
 }
@@ -466,13 +506,19 @@ bool LaserMapping::SyncPackages() {
         if (measures_.scan_->points.size() <= 1) {
             LOG(WARNING) << "Too few input point cloud!";
             lidar_end_time_ = measures_.lidar_begin_time_ + lidar_mean_scantime_;
-        } else if (measures_.scan_->points.back().timestamp / double(1000) < 0.5 * lidar_mean_scantime_) {
-            lidar_end_time_ = measures_.lidar_begin_time_ + lidar_mean_scantime_;
         } else {
-            scan_num_++;
-            lidar_end_time_ = measures_.lidar_begin_time_ + measures_.scan_->points.back().timestamp / double(1000);
-            lidar_mean_scantime_ +=
-                (measures_.scan_->points.back().timestamp / double(1000) - lidar_mean_scantime_) / scan_num_;
+            double max_rel_s = measures_.scan_->points.back().timestamp / double(1000);
+            if (max_rel_s <= 0.0 || max_rel_s > 0.5) {
+                max_rel_s = lidar_mean_scantime_;
+            } else if (max_rel_s < 0.5 * lidar_mean_scantime_) {
+                lidar_end_time_ = measures_.lidar_begin_time_ + lidar_mean_scantime_;
+                max_rel_s = -1.0;
+            }
+            if (max_rel_s > 0.0) {
+                scan_num_++;
+                lidar_end_time_ = measures_.lidar_begin_time_ + max_rel_s;
+                lidar_mean_scantime_ += (max_rel_s - lidar_mean_scantime_) / scan_num_;
+            }
         }
 
         lo::lidar_time_interval = lidar_mean_scantime_;

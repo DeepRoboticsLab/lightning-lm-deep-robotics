@@ -42,6 +42,9 @@ class PointCloudPreprocess {
     float &TimeScale() { return time_scale_; }
     LidarType GetLidarType() const { return lidar_type_; }
     void SetLidarType(LidarType lt) { lidar_type_ = lt; }
+    double LastScanBeginTime() const { return last_scan_begin_time_; }
+    double LastScanEndTime() const { return last_scan_end_time_; }
+    bool HasValidScanSpan() const { return has_valid_scan_span_; }
 
    private:
     void RoboSenseHandler(const sensor_msgs::msg::PointCloud2 ::SharedPtr &msg);
@@ -55,6 +58,9 @@ class PointCloudPreprocess {
     double blind_ = 0.01;
     float time_scale_ = 1e-3;
     bool given_offset_time_ = false;
+    double last_scan_begin_time_ = 0.0;
+    double last_scan_end_time_ = 0.0;
+    bool has_valid_scan_span_ = false;
 };
 }  // namespace lightning
 

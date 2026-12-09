@@ -32,14 +32,14 @@ class LoopClosing {
         double max_range_ = 30.0;    // 候选帧的最大距离
         double ndt_score_th_ = 0.6;  // ndt位姿分值
 
-        /// 图优化权重
-        double motion_trans_noise_ = 0.1;               // 位移权重
-        double motion_rot_noise_ = 3.0 * M_PI / 180.0;  // 旋转权重
+        /// 图优化权重 (EdgeSE3 rotation error uses half-angle q_xyz = 0.5*theta)
+        double motion_trans_noise_ = 0.08;              // 位移权重
+        double motion_rot_noise_ = 0.75 * M_PI / 180.0; // 旋转权重 (~1.5 deg/KF actual)
 
-        double loop_trans_noise_ = 0.2;               // 位移权重
-        double loop_rot_noise_ = 3.0 * M_PI / 180.0;  // 旋转权重
+        double loop_trans_noise_ = 0.08;                // 位移权重 (NDT+GICP 6-DoF)
+        double loop_rot_noise_ = 0.5 * M_PI / 180.0;    // 旋转权重 (~1.0 deg actual)
 
-        double rk_loop_th_ = 5.2 / 5;  // 回环的RK阈值
+        double rk_loop_th_ = 16.0;  // 6-DoF chi^2 robust kernel threshold (~chi2_0.99(6))
 
         bool with_height_ = true;
         bool optimize_on_every_keyframe_ = true;
@@ -80,6 +80,7 @@ class LoopClosing {
     Keyframe::Ptr last_attempt_kf_ = nullptr;
     Keyframe::Ptr cur_kf_ = nullptr;
     std::vector<Keyframe::Ptr> all_keyframes_;
+    std::vector<double> kf_arc_lengths_;
     std::vector<LoopCandidate> candidates_;
 
     AsyncMessageProcess<Keyframe::Ptr> kf_thread_;
