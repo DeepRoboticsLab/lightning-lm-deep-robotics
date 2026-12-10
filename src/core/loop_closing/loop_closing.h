@@ -57,6 +57,7 @@ class LoopClosing {
     /// 向回环中添加一个关键帧
     void AddKF(Keyframe::Ptr kf);
     void WaitUntilIdle() { kf_thread_.WaitUntilIdle(); }
+    void Finalize();
 
     /// 如果检测到新地回环并发生了优化，则调用回调
     using LoopClosedCallback = std::function<void()>;
@@ -101,6 +102,7 @@ class LoopClosing {
     std::vector<std::shared_ptr<miao::EdgeSE3>> edge_odom_;
     std::vector<std::shared_ptr<miao::EdgeSE3>> edge_loops_;
 
+    size_t finalized_kf_count_ = 0;
     LoopClosedCallback loop_cb_;
 };
 

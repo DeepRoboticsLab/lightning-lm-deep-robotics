@@ -3,6 +3,7 @@
 //
 
 #include "core/loop_closing/loop_closing.h"
+#include "core/loop_closing/revisit_plane_refine.h"
 
 #include <algorithm>
 #include <chrono>
@@ -40,10 +41,10 @@ constexpr double kVerifyInlierDist = 0.50;
 constexpr double kMinInlierRatio = 0.55;
 constexpr double kMaxMedianInlierDist = 0.22;
 constexpr double kMaxAlignedPairDist = 25.0;  // reject non-overlapping aligned pairs > 25 m apart
-constexpr double kSmallCorrTransTh = 1.5;     // <= 1.5 m & <= 5 deg commit directly; larger requires PCM
-constexpr double kSmallCorrRotDegTh = 5.0;
-constexpr double kPcmMaxTransErr = 0.6;       // pairwise cycle consistency threshold
-constexpr double kPcmMaxRotErrDeg = 2.5;
+constexpr double kSmallCorrTransTh = 1.0;     // <= 1.0 m & <= 3.5 deg commit directly; larger requires PCM
+constexpr double kSmallCorrRotDegTh = 3.5;
+constexpr double kPcmMaxTransErr = 0.38;      // strict pairwise cycle consistency rejects corridor sliding
+constexpr double kPcmMaxRotErrDeg = 2.0;
 constexpr int kPcmMinKfSep = 3;
 constexpr int kPcmMaxKfSep = 45;
 constexpr int kNdtNumThreads = 4;
@@ -178,7 +179,7 @@ void LoopClosing::HandleKF(Keyframe::Ptr kf) {
 void LoopClosing::DetectLoopCandidates() {
     candidates_.clear();
 
-    const int effective_loop_gap = std::min(options_.loop_kf_gap_, 5);
+    const int effective_loop_gap = std::min(options_.loop_kf_gap_, 4);
     if (last_loop_kf_ && int(cur_kf_->GetID() - last_loop_kf_->GetID()) <= effective_loop_gap) {
         LOG(INFO) << "skip because last loop kf: " << last_loop_kf_->GetID();
         return;
@@ -579,6 +580,19 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
                 best = coarse_z;
             }
         }
+        // Wide-basin recovery {10.0, 5.0, 2.5, 1.0} for >10 m open-loop drift on long loops.
+        if (!best.valid || best.inlier_ratio < 0.68) {
+            AlignResult wide = run_ndt_schedule({10.0, 5.0, 2.5, 1.0}, T_12_init);
+            if (is_better_align(wide, best)) {
+                best = wide;
+            }
+            if (has_z_shift && (!best.valid || best.inlier_ratio < 0.68)) {
+                AlignResult wide_z = run_ndt_schedule({10.0, 5.0, 2.5, 1.0}, T_12_z);
+                if (is_better_align(wide_z, best)) {
+                    best = wide_z;
+                }
+            }
+        }
     }
 
     if (!best.valid) {
@@ -588,10 +602,34 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
         return;
     }
 
+    // Sub-centimeter point-to-plane ICP polish to remove 0.5 m NDT voxel quantization bias.
+    const auto icp_res =
+        revisit_refine::PolishPointToPlaneICP(submap_kf1_base, submap_kf2_base, best.T_12, kf1->GetOptPose());
+    if (icp_res.ok) {
+        AlignResult polished = evaluate_alignment(icp_res.T_12, best.score_1m);
+        if (polished.valid && polished.inlier_ratio >= best.inlier_ratio - 0.03) {
+            best = polished;
+        }
+    }
+
     SE3 corr = T_12_init.inverse() * best.T_12;
+    const double corr_t_chk = corr.translation().norm();
+    const double corr_r_chk = corr.so3().log().norm() * 180.0 / M_PI;
+    // Reject 1D featureless corridor sliding on large corrections using horizontal 2D normal observability.
+    if (icp_res.ok && (corr_t_chk > kSmallCorrTransTh || corr_r_chk > kSmallCorrRotDegTh) &&
+        icp_res.horiz_eig_ratio < 0.035 && icp_res.horiz_eig_min < 6.0) {
+        LOG(INFO) << "lc reject 1D-degenerate " << c.idx1_ << "->" << c.idx2_
+                  << ": horiz_ratio=" << icp_res.horiz_eig_ratio
+                  << ", horiz_min=" << icp_res.horiz_eig_min
+                  << ", corr_t=" << corr_t_chk << "m";
+        return;
+    }
+
     LOG(INFO) << "lc verified " << c.idx1_ << "->" << c.idx2_ << ": score=" << best.score_1m
               << ", overlap=" << best.inlier_ratio << ", med_d=" << best.median_dist
-              << "m, tilt=" << best.tilt_deg << "deg, corr_xyz=" << corr.translation().transpose();
+              << "m, tilt=" << best.tilt_deg << "deg, icp_rms=" << icp_res.rms
+              << "m, h_ratio=" << icp_res.horiz_eig_ratio
+              << ", corr_xyz=" << corr.translation().transpose();
 
     c.Tij_ = best.T_12;
     c.ndt_score_ = best.score_1m;
@@ -826,6 +864,62 @@ void LoopClosing::PoseOptimization() {
         LOG(INFO) << "optimize finished, active loops: " << (edge_loops_.size() - cnt_outliers)
                   << "/" << edge_loops_.size();
     }
+}
+
+void LoopClosing::Finalize() {
+    WaitUntilIdle();
+    if (all_keyframes_.empty() || finalized_kf_count_ == all_keyframes_.size()) {
+        return;
+    }
+
+    bool has_active_loop = false;
+    for (const auto& e : edge_loops_) {
+        if (e->Level() == 0) {
+            has_active_loop = true;
+            break;
+        }
+    }
+    if (!has_active_loop && !options_.with_height_) {
+        finalized_kf_count_ = all_keyframes_.size();
+        return;
+    }
+
+    // 1. Full high-precision pose-graph polish across all accepted loop constraints.
+    if (optimizer_ && !kf_vert_.empty()) {
+        optimizer_->SetVerbose(false);
+        optimizer_->InitializeOptimization(0);
+        optimizer_->Optimize(150);
+        bool finite_poses = true;
+        for (const auto& vert : kf_vert_) {
+            const SE3 p = vert->Estimate();
+            if (!p.translation().allFinite() || !p.so3().unit_quaternion().coeffs().allFinite()) {
+                finite_poses = false;
+                break;
+            }
+        }
+        if (finite_poses) {
+            for (auto& vert : kf_vert_) {
+                all_keyframes_[vert->GetId()]->SetOptPose(vert->Estimate());
+            }
+        }
+    }
+
+    // 2. Coordinate-free revisit surface point-to-plane bundle refinement around verified loops.
+    if (has_active_loop && !options_.with_height_) {
+        const auto bres =
+            revisit_refine::RefineRevisitSurfaces(all_keyframes_, edge_loops_, info_motion_, info_loops_);
+        if (bres.changed) {
+            for (auto& vert : kf_vert_) {
+                vert->SetEstimate(all_keyframes_[vert->GetId()]->GetOptPose());
+            }
+        }
+    }
+
+    if (loop_cb_) {
+        loop_cb_();
+    }
+    finalized_kf_count_ = all_keyframes_.size();
+    LOG(INFO) << "loop closing finalize complete across " << all_keyframes_.size() << " keyframes";
 }
 
 }  // namespace lightning

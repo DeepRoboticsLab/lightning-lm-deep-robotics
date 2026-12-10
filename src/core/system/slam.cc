@@ -145,7 +145,10 @@ SlamSystem::~SlamSystem() {
     sensor_queue_.Quit();
     FinishRecording();
     LOG(INFO) << "SLAM input: lidar=" << lidar_messages_ << ", imu=" << imu_messages_;
-    if (lc_) lc_->WaitUntilIdle();
+    if (lc_) {
+        lc_->WaitUntilIdle();
+        lc_->Finalize();
+    }
     if (ui_) {
         ui_->Quit();
     }
@@ -178,7 +181,10 @@ void SlamSystem::SaveMap(const SaveMapService::Request::SharedPtr request,
 
 bool SlamSystem::SaveMap(const std::string& path) {
     sensor_queue_.WaitUntilIdle();
-    if (lc_) lc_->WaitUntilIdle();
+    if (lc_) {
+        lc_->WaitUntilIdle();
+        lc_->Finalize();
+    }
     if (lio_->GetAllKeyframes().empty()) {
         LOG(ERROR) << "No keyframes to save; provide LiDAR and IMU data first";
         return false;
