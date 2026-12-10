@@ -79,6 +79,7 @@ class LoopClosing {
 
     double ComputeActiveQuadraticChi2() const;
     bool FindConsistentPendingPeer(const LoopCandidate& c, LoopCandidate* matched_peer) const;
+    void SyncSubKeyframePoses();
 
     Options options_;
 
@@ -86,7 +87,8 @@ class LoopClosing {
     Keyframe::Ptr last_loop_kf_ = nullptr;
     Keyframe::Ptr last_attempt_kf_ = nullptr;
     Keyframe::Ptr cur_kf_ = nullptr;
-    std::vector<Keyframe::Ptr> all_keyframes_;
+    std::vector<Keyframe::Ptr> all_keyframes_;         // backbone keyframes indexed by GetGraphID()
+    std::vector<Keyframe::Ptr> trajectory_keyframes_;  // all keyframes (backbone + attitude sub-keyframes)
     std::vector<double> cum_path_len_;
     std::vector<LoopCandidate> candidates_;
     std::vector<LoopCandidate> pending_loops_;

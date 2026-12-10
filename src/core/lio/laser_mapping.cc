@@ -335,18 +335,55 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
     console::Odometry(cur_pts, effect_feat_num_, state_point_.pos_.x(), state_point_.pos_.y(), state_point_.pos_.z());
 
     /// keyframes
-    if (last_kf_ == nullptr) {
-        MakeKF();
+    if (last_backbone_kf_ == nullptr) {
+        MakeKF(true);
     } else {
-        SE3 last_pose = last_kf_->GetLIOPose();
+        SE3 last_backbone_pose = last_backbone_kf_->GetLIOPose();
         SE3 cur_pose = state_point_.GetPose();
-        if ((last_pose.translation() - cur_pose.translation()).norm() > options_.kf_dis_th_ ||
-            (last_pose.so3().inverse() * cur_pose.so3()).log().norm() > options_.kf_angle_th_) {
-            MakeKF();
-        } else if (!options_.is_in_slam_mode_ && (state_point_.timestamp_ - last_kf_->GetState().timestamp_) > 2.0) {
-            MakeKF();
+        const double bb_dist = (last_backbone_pose.translation() - cur_pose.translation()).norm();
+        const double bb_rot = (last_backbone_pose.so3().inverse() * cur_pose.so3()).log().norm();
+        if (bb_dist > options_.kf_dis_th_ || bb_rot > options_.kf_angle_th_) {
+            MakeKF(true);
+        } else if (!options_.is_in_slam_mode_ &&
+                   (state_point_.timestamp_ - last_backbone_kf_->GetState().timestamp_) > 2.0) {
+            MakeKF(true);
+        } else if (options_.is_in_slam_mode_ && has_real_point_timestamps_.load() &&
+                   all_keyframes_.size() < 15000) {
+            // Capture roll/pitch terrain transitions (curbs, ramps, speed bumps) on both rise
+            // and settle as attitude sub-keyframes without perturbing the uniform pose-graph backbone.
+            const SE3 last_kf_pose = last_kf_->GetLIOPose();
+            const double kf_dt = state_point_.timestamp_ - last_kf_->GetState().timestamp_;
+            const double kf_dist = (last_kf_pose.translation() - cur_pose.translation()).norm();
+            if (kf_dt >= 0.08 && kf_dist >= 0.05) {
+                const Vec3d up_last = last_kf_pose.so3() * Vec3d::UnitZ();
+                const Vec3d up_cur = cur_pose.so3() * Vec3d::UnitZ();
+                const double kf_tilt_deg =
+                    std::acos(std::clamp(up_last.dot(up_cur), -1.0, 1.0)) * 180.0 / M_PI;
+                bool need_sub_kf = (kf_tilt_deg >= 1.5);
+                if (!need_sub_kf && kf_dt >= 0.18 && kf_dist >= 0.08) {
+                    if (kf_tilt_deg >= 1.0) {
+                        need_sub_kf = true;
+                    } else if (has_prev_scan_rot_) {
+                        const double step_dt = state_point_.timestamp_ - prev_scan_time_;
+                        if (step_dt > 1e-3 && step_dt < 1.0) {
+                            const Vec3d up_prev = prev_scan_rot_ * Vec3d::UnitZ();
+                            const double step_tilt_deg =
+                                std::acos(std::clamp(up_prev.dot(up_cur), -1.0, 1.0)) * 180.0 / M_PI;
+                            if (step_tilt_deg >= 0.6 && (step_tilt_deg / step_dt) >= 6.0) {
+                                need_sub_kf = true;
+                            }
+                        }
+                    }
+                }
+                if (need_sub_kf) {
+                    MakeKF(false);
+                }
+            }
         }
     }
+    prev_scan_rot_ = state_point_.rot_;
+    prev_scan_time_ = state_point_.timestamp_;
+    has_prev_scan_rot_ = true;
 
     UpdateIMUPrediction();
 
@@ -372,13 +409,15 @@ void LaserMapping::UpdateIMUPrediction() {
     }
 }
 
-void LaserMapping::MakeKF() {
-    Keyframe::Ptr kf = std::make_shared<Keyframe>(kf_id_++, scan_undistort_, state_point_);
+void LaserMapping::MakeKF(bool is_backbone) {
+    CloudPtr kf_cloud = is_backbone ? scan_undistort_ : VoxelGrid(scan_undistort_, 0.25f);
+    Keyframe::Ptr kf = std::make_shared<Keyframe>(kf_id_++, kf_cloud, state_point_);
+    kf->SetBackbone(is_backbone);
+    if (is_backbone) {
+        kf->SetGraphID(backbone_kf_id_++);
+    }
 
     if (last_kf_) {
-        // LOG(INFO) << "last kf lio: " << last_kf_->GetLIOPose().translation().transpose()
-        //           << ", opt: " << last_kf_->GetOptPose().translation().transpose();
-
         /// opt pose 用之前的递推
         SE3 delta = last_kf_->GetLIOPose().inverse() * kf->GetLIOPose();
         kf->SetOptPose(last_kf_->GetOptPose() * delta);
@@ -399,6 +438,9 @@ void LaserMapping::MakeKF() {
     }
 
     last_kf_ = kf;
+    if (is_backbone) {
+        last_backbone_kf_ = kf;
+    }
 }
 
 void LaserMapping::ProcessPointCloud2(const sensor_msgs::msg::PointCloud2::SharedPtr &msg) {
@@ -816,6 +858,10 @@ CloudPtr LaserMapping::GetGlobalMap(bool use_lio_pose, bool use_voxel, float res
     CloudPtr global_map(new PointCloudType);
 
     for (auto &kf : all_keyframes_) {
+        LOG(INFO) << "kf " << kf->GetID() << ", pose: " << kf->GetOptPose().translation().transpose();
+        if (!kf->IsBackbone()) {
+            continue;
+        }
         CloudPtr cloud = kf->GetCloud();
 
         CloudPtr cloud_filter(new PointCloudType);
@@ -836,8 +882,6 @@ CloudPtr LaserMapping::GetGlobalMap(bool use_lio_pose, bool use_voxel, float res
         }
 
         *global_map += *cloud_trans;
-
-        LOG(INFO) << "kf " << kf->GetID() << ", pose: " << kf->GetOptPose().translation().transpose();
     }
 
     CloudPtr global_map_filtered(new PointCloudType);

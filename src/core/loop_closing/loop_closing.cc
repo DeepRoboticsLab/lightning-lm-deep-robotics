@@ -143,11 +143,27 @@ void LoopClosing::AddKF(Keyframe::Ptr kf) {
 }
 
 void LoopClosing::HandleKF(Keyframe::Ptr kf) {
+    if (!kf) {
+        return;
+    }
+    if (!trajectory_keyframes_.empty() && trajectory_keyframes_.back() == kf) {
+        return;
+    }
+    trajectory_keyframes_.emplace_back(kf);
+
+    if (!kf->IsBackbone()) {
+        if (last_kf_ != nullptr) {
+            SE3 delta_lio = last_kf_->GetLIOPose().inverse() * kf->GetLIOPose();
+            kf->SetOptPose(last_kf_->GetOptPose() * delta_lio);
+        }
+        return;
+    }
+
     if (kf == last_kf_) {
         return;
     }
 
-    // Keep OptPose strictly consistent with the latest optimized previous keyframe
+    // Keep OptPose strictly consistent with the latest optimized previous backbone keyframe
     // so online async execution and offline execution propagate poses identically.
     if (last_kf_ != nullptr) {
         SE3 delta_lio = last_kf_->GetLIOPose().inverse() * kf->GetLIOPose();
@@ -164,7 +180,7 @@ void LoopClosing::HandleKF(Keyframe::Ptr kf) {
     DetectLoopCandidates();
 
     if (options_.verbose_) {
-        LOG(INFO) << "lc: get kf " << cur_kf_->GetID() << " candi: " << candidates_.size();
+        LOG(INFO) << "lc: get kf " << cur_kf_->GetGraphID() << " candi: " << candidates_.size();
     }
 
     // 计算回环位姿
@@ -180,17 +196,17 @@ void LoopClosing::DetectLoopCandidates() {
     candidates_.clear();
 
     const int effective_loop_gap = std::min(options_.loop_kf_gap_, 4);
-    if (last_loop_kf_ && int(cur_kf_->GetID() - last_loop_kf_->GetID()) <= effective_loop_gap) {
-        LOG(INFO) << "skip because last loop kf: " << last_loop_kf_->GetID();
+    if (last_loop_kf_ && int(cur_kf_->GetGraphID() - last_loop_kf_->GetGraphID()) <= effective_loop_gap) {
+        LOG(INFO) << "skip because last loop kf: " << last_loop_kf_->GetGraphID();
         return;
     }
     const int effective_retry_gap = std::min(options_.loop_retry_kf_gap_, 3);
-    if (last_attempt_kf_ && int(cur_kf_->GetID() - last_attempt_kf_->GetID()) < effective_retry_gap) {
+    if (last_attempt_kf_ && int(cur_kf_->GetGraphID() - last_attempt_kf_->GetGraphID()) < effective_retry_gap) {
         return;
     }
 
     const Vec3d cur_p = cur_kf_->GetOptPose().translation();
-    const uint64_t cur_id = cur_kf_->GetID();
+    const uint64_t cur_id = cur_kf_->GetGraphID();
     const double cur_path = cum_path_len_[cur_id];
     const double range_th = options_.max_range_;
 
@@ -202,7 +218,7 @@ void LoopClosing::DetectLoopCandidates() {
     in_range.reserve(all_keyframes_.size());
 
     for (const auto& kf : all_keyframes_) {
-        const uint64_t kf_id = kf->GetID();
+        const uint64_t kf_id = kf->GetGraphID();
         if (kf_id >= cur_id || int(cur_id - kf_id) < options_.closest_id_th_) {
             continue;
         }
@@ -301,8 +317,8 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
 
     // Build local submaps in each keyframe's own local body frame using local LIO relative poses
     // and exact LiDAR-to-IMU extrinsics.
-    const int kf1_id = static_cast<int>(kf1->GetID());
-    const int kf2_id = static_cast<int>(kf2->GetID());
+    const int kf1_id = static_cast<int>(kf1->GetGraphID());
+    const int kf2_id = static_cast<int>(kf2->GetGraphID());
     const int max_kf1_neighbor = std::max(kf1_id, kf2_id - std::max(5, options_.closest_id_th_ / 2));
 
     auto build_local_submap = [this](int center_id, int low_offset, int high_offset, int stride,
@@ -684,7 +700,7 @@ double LoopClosing::ComputeActiveQuadraticChi2() const {
 
 void LoopClosing::PoseOptimization() {
     auto v = std::make_shared<miao::VertexSE3>();
-    v->SetId(cur_kf_->GetID());
+    v->SetId(cur_kf_->GetGraphID());
     v->SetEstimate(cur_kf_->GetOptPose());
     if (kf_vert_.empty()) {
         v->SetFixed(true);
@@ -694,11 +710,11 @@ void LoopClosing::PoseOptimization() {
     kf_vert_.emplace_back(v);
 
     // Sequential odometry constraint (id - 1 -> id).
-    if (cur_kf_->GetID() > 0) {
-        int prev_id = static_cast<int>(cur_kf_->GetID()) - 1;
+    if (cur_kf_->GetGraphID() > 0) {
+        int prev_id = static_cast<int>(cur_kf_->GetGraphID()) - 1;
         auto prev_kf = all_keyframes_.at(prev_id);
         auto e = std::make_shared<miao::EdgeSE3>();
-        e->SetVertex(0, optimizer_->GetVertex(prev_kf->GetID()));
+        e->SetVertex(0, optimizer_->GetVertex(prev_kf->GetGraphID()));
         e->SetVertex(1, v);
 
         SE3 motion = prev_kf->GetLIOPose().inverse() * cur_kf_->GetLIOPose();
@@ -717,7 +733,7 @@ void LoopClosing::PoseOptimization() {
     }
 
     // Prune stale pending candidates outside the PCM window.
-    const uint64_t cur_id = cur_kf_->GetID();
+    const uint64_t cur_id = cur_kf_->GetGraphID();
     pending_loops_.erase(
         std::remove_if(pending_loops_.begin(), pending_loops_.end(),
                        [cur_id](const LoopCandidate& p) {
@@ -857,6 +873,8 @@ void LoopClosing::PoseOptimization() {
             all_keyframes_[vert->GetId()]->SetOptPose(pose);
         }
 
+        SyncSubKeyframePoses();
+
         if (loop_cb_) {
             loop_cb_();
         }
@@ -866,9 +884,70 @@ void LoopClosing::PoseOptimization() {
     }
 }
 
+void LoopClosing::SyncSubKeyframePoses() {
+    if (trajectory_keyframes_.empty()) {
+        return;
+    }
+    std::vector<size_t> bb_indices;
+    bb_indices.reserve(all_keyframes_.size());
+    for (size_t i = 0; i < trajectory_keyframes_.size(); ++i) {
+        if (trajectory_keyframes_[i]->IsBackbone()) {
+            bb_indices.push_back(i);
+        }
+    }
+    if (bb_indices.empty()) {
+        return;
+    }
+
+    // Geodesic SE(3) interpolation between forward/backward LIO propagation from adjacent
+    // optimized backbone keyframes: zero lever-arm, exact at both endpoints, preserves high-rate attitude.
+    for (size_t b = 0; b + 1 < bb_indices.size(); ++b) {
+        const size_t ia = bb_indices[b];
+        const size_t ib = bb_indices[b + 1];
+        if (ib <= ia + 1) {
+            continue;
+        }
+        const auto& kf_a = trajectory_keyframes_[ia];
+        const auto& kf_b = trajectory_keyframes_[ib];
+        const SE3 L_a_inv = kf_a->GetLIOPose().inverse();
+        const SE3 L_b_inv = kf_b->GetLIOPose().inverse();
+        const SE3 O_a = kf_a->GetOptPose();
+        const SE3 O_b = kf_b->GetOptPose();
+        const double t_a = kf_a->GetState().timestamp_;
+        const double t_b = kf_b->GetState().timestamp_;
+        const double denom = t_b - t_a;
+
+        for (size_t k = ia + 1; k < ib; ++k) {
+            const auto& kf_k = trajectory_keyframes_[k];
+            const SE3 L_k = kf_k->GetLIOPose();
+            const double s =
+                (denom > 1e-6) ? std::clamp((kf_k->GetState().timestamp_ - t_a) / denom, 0.0, 1.0)
+                               : static_cast<double>(k - ia) / static_cast<double>(ib - ia);
+            const SE3 P_fwd = O_a * (L_a_inv * L_k);
+            const SE3 P_bwd = O_b * (L_b_inv * L_k);
+            const SE3 O_k = P_fwd * SE3::exp(s * (P_fwd.inverse() * P_bwd).log());
+            if (O_k.translation().allFinite() && O_k.so3().unit_quaternion().coeffs().allFinite()) {
+                kf_k->SetOptPose(O_k);
+            }
+        }
+    }
+
+    // Propagate any trailing sub-keyframes after the final backbone keyframe.
+    const size_t ilast = bb_indices.back();
+    if (ilast + 1 < trajectory_keyframes_.size()) {
+        const auto& kf_last = trajectory_keyframes_[ilast];
+        const SE3 L_last_inv = kf_last->GetLIOPose().inverse();
+        const SE3 O_last = kf_last->GetOptPose();
+        for (size_t k = ilast + 1; k < trajectory_keyframes_.size(); ++k) {
+            const auto& kf_k = trajectory_keyframes_[k];
+            kf_k->SetOptPose(O_last * (L_last_inv * kf_k->GetLIOPose()));
+        }
+    }
+}
+
 void LoopClosing::Finalize() {
     WaitUntilIdle();
-    if (all_keyframes_.empty() || finalized_kf_count_ == all_keyframes_.size()) {
+    if (all_keyframes_.empty() || finalized_kf_count_ == trajectory_keyframes_.size()) {
         return;
     }
 
@@ -880,7 +959,8 @@ void LoopClosing::Finalize() {
         }
     }
     if (!has_active_loop && !options_.with_height_) {
-        finalized_kf_count_ = all_keyframes_.size();
+        SyncSubKeyframePoses();
+        finalized_kf_count_ = trajectory_keyframes_.size();
         return;
     }
 
@@ -915,11 +995,14 @@ void LoopClosing::Finalize() {
         }
     }
 
+    SyncSubKeyframePoses();
+
     if (loop_cb_) {
         loop_cb_();
     }
-    finalized_kf_count_ = all_keyframes_.size();
-    LOG(INFO) << "loop closing finalize complete across " << all_keyframes_.size() << " keyframes";
+    finalized_kf_count_ = trajectory_keyframes_.size();
+    LOG(INFO) << "loop closing finalize complete across " << all_keyframes_.size()
+              << " backbone / " << trajectory_keyframes_.size() << " total keyframes";
 }
 
 }  // namespace lightning

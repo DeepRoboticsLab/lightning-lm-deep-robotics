@@ -125,7 +125,7 @@ class LaserMapping {
     bool LoadParamsFromYAML(const std::string &yaml);
 
     /// 创建关键帧
-    void MakeKF();
+    void MakeKF(bool is_backbone = true);
     void UpdateIMUPrediction();
 
    private:
@@ -148,6 +148,8 @@ class LaserMapping {
 
     std::vector<Keyframe::Ptr> all_keyframes_;
     Keyframe::Ptr last_kf_ = nullptr;
+    Keyframe::Ptr last_backbone_kf_ = nullptr;
+    unsigned long backbone_kf_id_ = 0;
     int kf_id_ = 0;
 
     /// point clouds data
@@ -199,6 +201,9 @@ class LaserMapping {
     double cumulative_path_len_ = 0.0;
     Vec3d last_map_pos_ = Vec3d::Zero();
     bool has_last_map_pos_ = false;
+    SO3 prev_scan_rot_;
+    double prev_scan_time_ = 0.0;
+    bool has_prev_scan_rot_ = false;
 
     ///////////////////////// EKF inputs and output ///////////////////////////////////////////////////////
     MeasureGroup measures_;  // sync IMU and lidar scan
