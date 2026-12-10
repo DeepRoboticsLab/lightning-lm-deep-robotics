@@ -42,7 +42,7 @@ constexpr double kMaxMedianInlierDist = 0.22;
 constexpr double kMaxAlignedPairDist = 25.0;  // reject non-overlapping aligned pairs > 25 m apart
 constexpr double kSmallCorrTransTh = 1.5;     // <= 1.5 m & <= 5 deg commit directly; larger requires PCM
 constexpr double kSmallCorrRotDegTh = 5.0;
-constexpr double kPcmMaxTransErr = 1.2;       // pairwise cycle consistency threshold
+constexpr double kPcmMaxTransErr = 0.6;       // pairwise cycle consistency threshold
 constexpr double kPcmMaxRotErrDeg = 2.5;
 constexpr int kPcmMinKfSep = 3;
 constexpr int kPcmMaxKfSep = 45;

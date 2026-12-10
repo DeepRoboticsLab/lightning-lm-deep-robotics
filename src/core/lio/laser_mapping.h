@@ -196,6 +196,9 @@ class LaserMapping {
     int effect_feat_num_ = 0, frame_num_ = 0;
 
     double last_lidar_time_ = 0;
+    double cumulative_path_len_ = 0.0;
+    Vec3d last_map_pos_ = Vec3d::Zero();
+    bool has_last_map_pos_ = false;
 
     ///////////////////////// EKF inputs and output ///////////////////////////////////////////////////////
     MeasureGroup measures_;  // sync IMU and lidar scan

@@ -219,7 +219,10 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
         for (int i = 0; i < scan_undistort_->size(); i++) {
             PointBodyToWorld(scan_undistort_->points[i], scan_down_world_->points[i]);
         }
-        ivox_->AddPoints(scan_down_world_->points);
+        cumulative_path_len_ = 0.0;
+        last_map_pos_ = state_point_.pos_;
+        has_last_map_pos_ = true;
+        ivox_->AddPoints(scan_down_world_->points, cumulative_path_len_);
 
         first_lidar_time_ = measures_.lidar_end_time_;
         state_point_.timestamp_ = lidar_end_time_;
@@ -314,6 +317,15 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
             pos_lidar_ = state_point_.pos_ + state_point_.rot_ * state_point_.offset_t_lidar_;
         },
         "IEKF Solve and Update");
+
+    if (has_last_map_pos_) {
+        const double step = (state_point_.pos_ - last_map_pos_).norm();
+        if (std::isfinite(step) && step < 5.0) {
+            cumulative_path_len_ += step;
+        }
+    }
+    last_map_pos_ = state_point_.pos_;
+    has_last_map_pos_ = true;
 
     // update local map
     Timer::Evaluate([&, this]() { MapIncremental(); }, "    Incremental Mapping");
@@ -637,8 +649,18 @@ void LaserMapping::MapIncremental() {
 
     Timer::Evaluate(
         [&, this]() {
-            ivox_->AddPoints(points_to_add);
-            ivox_->AddPoints(point_no_need_downsample);
+            ivox_->AddPoints(points_to_add, cumulative_path_len_);
+            ivox_->AddPoints(point_no_need_downsample, cumulative_path_len_);
+            // Expire stale distant frontend voxels from far-past passes so open-loop
+            // revisits cannot mix drifted historical geometry into the local submap.
+            constexpr double kLocalMapPathLen = 220.0;
+            constexpr float kLocalMapProtectRadius = 50.0f;
+            if (cumulative_path_len_ > kLocalMapPathLen) {
+                ivox_->PruneOlderThanPath(cumulative_path_len_ - kLocalMapPathLen,
+                                          state_point_.pos_.cast<float>(),
+                                          kLocalMapProtectRadius,
+                                          cumulative_path_len_);
+            }
         },
         "    IVox Add Points");
 }

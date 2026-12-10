@@ -71,6 +71,9 @@ class IVox {
      * @param points_to_add
      */
     void AddPoints(const PointVector& points_to_add);
+    void AddPoints(const PointVector& points_to_add, double current_path_len);
+    size_t PruneOlderThanPath(double min_path_len, const PtType& cur_pos,
+                              float protect_radius, double current_path_len);
 
     /// get nn
     bool GetClosestPoint(const PointType& pt, PointType& closest_pt);
@@ -98,9 +101,14 @@ class IVox {
     KeyType Pos2Grid(const PtType& pt) const;
 
     Options options_;
-    std::unordered_map<KeyType, typename std::list<std::pair<KeyType, NodeType>>::iterator, math::hash_vec<dim>>
-        grids_map_;                                        // voxel hash map
-    std::list<std::pair<KeyType, NodeType>> grids_cache_;  // voxel cache
+    struct GridEntry {
+        KeyType first;
+        NodeType second;
+        double path_len = 0.0;
+    };
+    std::unordered_map<KeyType, typename std::list<GridEntry>::iterator, math::hash_vec<dim>>
+        grids_map_;                         // voxel hash map
+    std::list<GridEntry> grids_cache_;      // voxel cache (LRU ordered by path_len)
     std::vector<KeyType> nearby_grids_;                    // nearbys
 };
 
@@ -256,7 +264,12 @@ bool IVox<dim, node_type, PointType>::GetClosestPoint(const PointVector& cloud, 
 
 template <int dim, IVoxNodeType node_type, typename PointType>
 void IVox<dim, node_type, PointType>::AddPoints(const PointVector& points_to_add) {
-    std::for_each(points_to_add.begin(), points_to_add.end(), [this](const auto& pt) {
+    AddPoints(points_to_add, 0.0);
+}
+
+template <int dim, IVoxNodeType node_type, typename PointType>
+void IVox<dim, node_type, PointType>::AddPoints(const PointVector& points_to_add, double current_path_len) {
+    std::for_each(points_to_add.begin(), points_to_add.end(), [this, current_path_len](const auto& pt) {
         auto key = Pos2Grid(math::ToEigen<float, dim>(pt));
 
         auto iter = grids_map_.find(key);
@@ -264,7 +277,7 @@ void IVox<dim, node_type, PointType>::AddPoints(const PointVector& points_to_add
             PointType center;
             center.getVector3fMap() = key.template cast<float>() * options_.resolution_;
 
-            grids_cache_.push_front({key, NodeType(center, options_.resolution_)});
+            grids_cache_.push_front(GridEntry{key, NodeType(center, options_.resolution_), current_path_len});
             grids_map_.insert({key, grids_cache_.begin()});
 
             grids_cache_.front().second.InsertPoint(pt);
@@ -275,10 +288,35 @@ void IVox<dim, node_type, PointType>::AddPoints(const PointVector& points_to_add
             }
         } else {
             iter->second->second.InsertPoint(pt);
+            iter->second->path_len = std::max(iter->second->path_len, current_path_len);
             grids_cache_.splice(grids_cache_.begin(), grids_cache_, iter->second);
             grids_map_[key] = grids_cache_.begin();
         }
     });
+}
+
+template <int dim, IVoxNodeType node_type, typename PointType>
+size_t IVox<dim, node_type, PointType>::PruneOlderThanPath(double min_path_len, const PtType& cur_pos,
+                                                           float protect_radius, double current_path_len) {
+    if (min_path_len >= current_path_len) {
+        return 0;
+    }
+    size_t pruned = 0;
+    const float protect_r2 = protect_radius * protect_radius;
+    while (!grids_cache_.empty() && grids_cache_.back().path_len < min_path_len) {
+        auto last_it = std::prev(grids_cache_.end());
+        PtType center = last_it->first.template cast<float>() * options_.resolution_;
+        if ((center - cur_pos).squaredNorm() <= protect_r2) {
+            last_it->path_len = current_path_len;
+            grids_cache_.splice(grids_cache_.begin(), grids_cache_, last_it);
+            grids_map_[last_it->first] = grids_cache_.begin();
+        } else {
+            grids_map_.erase(last_it->first);
+            grids_cache_.pop_back();
+            ++pruned;
+        }
+    }
+    return pruned;
 }
 
 template <int dim, IVoxNodeType node_type, typename PointType>
