@@ -649,6 +649,7 @@ void LaserMapping::MapIncremental() {
 
     Timer::Evaluate(
         [&, this]() {
+            ivox_->TouchPoints(scan_down_world_->points, cumulative_path_len_);
             ivox_->AddPoints(points_to_add, cumulative_path_len_);
             ivox_->AddPoints(point_no_need_downsample, cumulative_path_len_);
             // Expire stale distant frontend voxels from far-past passes so open-loop

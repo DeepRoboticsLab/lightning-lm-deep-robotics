@@ -72,6 +72,7 @@ class IVox {
      */
     void AddPoints(const PointVector& points_to_add);
     void AddPoints(const PointVector& points_to_add, double current_path_len);
+    void TouchPoints(const PointVector& points, double current_path_len);
     size_t PruneOlderThanPath(double min_path_len, const PtType& cur_pos,
                               float protect_radius, double current_path_len);
 
@@ -293,6 +294,19 @@ void IVox<dim, node_type, PointType>::AddPoints(const PointVector& points_to_add
             grids_map_[key] = grids_cache_.begin();
         }
     });
+}
+
+template <int dim, IVoxNodeType node_type, typename PointType>
+void IVox<dim, node_type, PointType>::TouchPoints(const PointVector& points, double current_path_len) {
+    for (const auto& pt : points) {
+        auto key = Pos2Grid(math::ToEigen<float, dim>(pt));
+        auto iter = grids_map_.find(key);
+        if (iter != grids_map_.end()) {
+            iter->second->path_len = std::max(iter->second->path_len, current_path_len);
+            grids_cache_.splice(grids_cache_.begin(), grids_cache_, iter->second);
+            grids_map_[key] = grids_cache_.begin();
+        }
+    }
 }
 
 template <int dim, IVoxNodeType node_type, typename PointType>

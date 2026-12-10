@@ -238,6 +238,38 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
     Vec3d gyro = Vec3d::Zero();
     bool has_valid_imu_step = false;
 
+    const Vec3d eff_cov_gyr = use_physical_mems_bounds_ ? cov_gyr_.cwiseMin(0.001) : cov_gyr_;
+    const Vec3d eff_cov_bg = use_physical_mems_bounds_ ? cov_bias_gyr_.cwiseMin(1e-6) : cov_bias_gyr_;
+    const Vec3d eff_cov_ba = use_physical_mems_bounds_ ? cov_bias_acc_.cwiseMin(1e-5) : cov_bias_acc_;
+
+    auto predict_substepped = [&](double total_dt, const Vec3d &gyro_in, const Vec3d &acc_in) {
+        if (total_dt <= 1e-9) {
+            return;
+        }
+        // Physical impact/saturation guard: hard mechanical shocks (> 2.2g) induce MEMS cross-axis
+        // nonlinearity and aliasing; inflate accelerometer covariance and cap extreme impact spikes.
+        Vec3d acc_use = acc_in;
+        const double acc_norm = acc_in.norm();
+        double acc_cov_scale = 1.0;
+        if (acc_norm > 22.0) {
+            const double excess = (acc_norm - 22.0) / 5.0;
+            acc_cov_scale = 1.0 + excess * excess;
+            if (acc_norm > 30.0) {
+                acc_use *= (30.0 / acc_norm);
+            }
+        }
+        Q_.block<3, 3>(0, 0).diagonal() = eff_cov_gyr;
+        Q_.block<3, 3>(3, 3).diagonal() = cov_acc_ * acc_cov_scale;
+        Q_.block<3, 3>(6, 6).diagonal() = eff_cov_bg;
+        Q_.block<3, 3>(9, 9).diagonal() = eff_cov_ba;
+
+        const int steps = total_dt > 0.025 ? static_cast<int>(std::ceil(total_dt / 0.01)) : 1;
+        const double sub_dt = total_dt / steps;
+        for (int s = 0; s < steps; ++s) {
+            kf_state.Predict(sub_dt, Q_, gyro_in, acc_use);
+        }
+    };
+
     for (size_t i = 0; i + 1 < v_imu.size(); ++i) {
         const auto &head = v_imu[i];
         const auto &tail = v_imu[i + 1];
@@ -270,28 +302,7 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
             break;
         }
 
-        // When hardware per-point timestamps enable exact continuous-time deskew, bound legacy
-        // uncalibrated YAML gyro/bias noise placeholders to physically realistic MEMS noise floors
-        // while preserving any tighter user-calibrated YAML values and leaving accelerometer noise untouched.
-        // For synthetic-timestamp streams without hardware per-point times, retain YAML covariances.
-        const Vec3d eff_cov_gyr = use_physical_mems_bounds_ ? cov_gyr_.cwiseMin(0.001) : cov_gyr_;
-        const Vec3d eff_cov_bg = use_physical_mems_bounds_ ? cov_bias_gyr_.cwiseMin(1e-6) : cov_bias_gyr_;
-        const Vec3d eff_cov_ba = use_physical_mems_bounds_ ? cov_bias_acc_.cwiseMin(1e-5) : cov_bias_acc_;
-        Q_.block<3, 3>(0, 0).diagonal() = eff_cov_gyr;
-        Q_.block<3, 3>(3, 3).diagonal() = cov_acc_;
-        Q_.block<3, 3>(6, 6).diagonal() = eff_cov_bg;
-        Q_.block<3, 3>(9, 9).diagonal() = eff_cov_ba;
-
-        if (dt > 0.1) {
-            LOG(WARNING) << "subdividing large IMU gap dt: " << dt;
-            const int substeps = static_cast<int>(std::ceil(dt / 0.05));
-            const double sub_dt = dt / substeps;
-            for (int s = 0; s < substeps; ++s) {
-                kf_state.Predict(sub_dt, Q_, gyro, acc);
-            }
-        } else {
-            kf_state.Predict(dt, Q_, gyro, acc);
-        }
+        predict_substepped(dt, gyro, acc);
 
         /* save the poses at each IMU measurement (using absolute timestamp in offset_time) */
         imu_state = kf_state.GetX();
@@ -313,7 +324,7 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
     if (pcl_end_time > t_last_prop) {
         dt = pcl_end_time - t_last_prop;
         if (dt < 0.5 && has_valid_imu_step) {
-            kf_state.Predict(dt, Q_, gyro, acc);
+            predict_substepped(dt, gyro, acc);
             imu_state = kf_state.GetX();
             pose_history_.emplace_back(pcl_end_time, acc_s_last_, angvel_last_, imu_state.vel_, imu_state.pos_,
                                        imu_state.rot_.matrix());
