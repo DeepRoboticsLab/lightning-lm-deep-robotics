@@ -3,6 +3,7 @@
 //
 
 #include "core/loop_closing/loop_closing.h"
+#include <algorithm>
 #include <chrono>
 #include "common/keyframe.h"
 #include "common/loop_candidate.h"
@@ -299,7 +300,13 @@ void LoopClosing::PoseOptimization() {
         e->SetVertex(0, optimizer_->GetVertex(c.idx1_));
         e->SetVertex(1, optimizer_->GetVertex(c.idx2_));
         e->SetMeasurement(c.Tij_);
-        e->SetInformation(info_loops_);
+
+        // High-confidence registrations constrain the pose graph more than a
+        // barely-accepted match.  This lets a clean revisit pull back long-term
+        // drift while the Cauchy kernel still rejects inconsistent loops.
+        double quality = (c.ndt_score_ - options_.ndt_score_th_) / std::max(1e-9, 2.0 - options_.ndt_score_th_);
+        quality = std::clamp(quality, 0.0, 1.0);
+        e->SetInformation(info_loops_ * (1.0 + 3.0 * quality));
 
         auto rk = std::make_shared<miao::RobustKernelCauchy>();
         rk->SetDelta(options_.rk_loop_th_);
