@@ -125,7 +125,7 @@ class LaserMapping {
     bool LoadParamsFromYAML(const std::string &yaml);
 
     /// 创建关键帧
-    void MakeKF();
+    void MakeKF(bool is_backbone = true);
     void UpdateIMUPrediction();
 
    private:
@@ -148,6 +148,8 @@ class LaserMapping {
 
     std::vector<Keyframe::Ptr> all_keyframes_;
     Keyframe::Ptr last_kf_ = nullptr;
+    Keyframe::Ptr last_backbone_kf_ = nullptr;
+    unsigned long backbone_kf_id_ = 0;
     int kf_id_ = 0;
 
     /// point clouds data
@@ -165,6 +167,7 @@ class LaserMapping {
 
     std::mutex mtx_buffer_;
     std::deque<double> time_buffer_;
+    std::deque<double> end_time_buffer_;
 
     std::deque<PointCloudType::Ptr> lidar_buffer_;
     std::deque<lightning::IMUPtr> imu_buffer_;
@@ -173,6 +176,9 @@ class LaserMapping {
     bool keep_first_imu_estimation_ = false;    // 在没有建立地图前，是否要使用前几帧的IMU状态
     double timediff_lidar_wrt_imu_ = 0.0;
     double last_timestamp_lidar_ = 0;
+    double last_lidar_end_received_ = -1.0;
+    double last_update_lidar_end_time_ = -1.0;
+    std::atomic<bool> has_real_point_timestamps_{false};
     double lidar_end_time_ = 0;
     double last_timestamp_imu_ = -1.0;
     double first_lidar_time_ = 0.0;
@@ -192,6 +198,12 @@ class LaserMapping {
     int effect_feat_num_ = 0, frame_num_ = 0;
 
     double last_lidar_time_ = 0;
+    double cumulative_path_len_ = 0.0;
+    Vec3d last_map_pos_ = Vec3d::Zero();
+    bool has_last_map_pos_ = false;
+    SO3 prev_scan_rot_;
+    double prev_scan_time_ = 0.0;
+    bool has_prev_scan_rot_ = false;
 
     ///////////////////////// EKF inputs and output ///////////////////////////////////////////////////////
     MeasureGroup measures_;  // sync IMU and lidar scan

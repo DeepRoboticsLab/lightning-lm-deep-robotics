@@ -32,14 +32,17 @@ class LoopClosing {
         double max_range_ = 30.0;    // 候选帧的最大距离
         double ndt_score_th_ = 0.6;  // ndt位姿分值
 
-        /// 图优化权重
-        double motion_trans_noise_ = 0.1;               // 位移权重
-        double motion_rot_noise_ = 3.0 * M_PI / 180.0;  // 旋转权重
+        /// 图优化权重 (full 6-DoF inertial-LIO covariance: gravity constrains roll/pitch tighter than yaw)
+        double motion_trans_noise_ = 0.08;                 // horizontal odometry translation sigma (m)
+        double motion_trans_z_noise_ = 0.15;               // vertical odometry translation sigma (m)
+        double motion_rp_noise_ = 0.20 * M_PI / 180.0;     // gravity-anchored roll/pitch sigma (rad)
+        double motion_rot_noise_ = 0.75 * M_PI / 180.0;    // yaw odometry sigma (rad)
 
-        double loop_trans_noise_ = 0.2;               // 位移权重
-        double loop_rot_noise_ = 3.0 * M_PI / 180.0;  // 旋转权重
+        double loop_trans_noise_ = 0.15;                   // loop translation sigma (m)
+        double loop_rp_noise_ = 0.8 * M_PI / 180.0;        // loop roll/pitch sigma (rad)
+        double loop_rot_noise_ = 1.5 * M_PI / 180.0;       // loop yaw sigma (rad)
 
-        double rk_loop_th_ = 5.2 / 5;  // 回环的RK阈值
+        double rk_loop_th_ = 4.5;  // Huber robust kernel delta (sqrt chi2 units)
 
         bool with_height_ = true;
         bool optimize_on_every_keyframe_ = true;
@@ -54,6 +57,7 @@ class LoopClosing {
     /// 向回环中添加一个关键帧
     void AddKF(Keyframe::Ptr kf);
     void WaitUntilIdle() { kf_thread_.WaitUntilIdle(); }
+    void Finalize();
 
     /// 如果检测到新地回环并发生了优化，则调用回调
     using LoopClosedCallback = std::function<void()>;
@@ -73,14 +77,21 @@ class LoopClosing {
     /// 优化位姿
     void PoseOptimization();
 
+    double ComputeActiveQuadraticChi2() const;
+    bool FindConsistentPendingPeer(const LoopCandidate& c, LoopCandidate* matched_peer) const;
+    void SyncSubKeyframePoses();
+
     Options options_;
 
     Keyframe::Ptr last_kf_ = nullptr;
     Keyframe::Ptr last_loop_kf_ = nullptr;
     Keyframe::Ptr last_attempt_kf_ = nullptr;
     Keyframe::Ptr cur_kf_ = nullptr;
-    std::vector<Keyframe::Ptr> all_keyframes_;
+    std::vector<Keyframe::Ptr> all_keyframes_;         // backbone keyframes indexed by GetGraphID()
+    std::vector<Keyframe::Ptr> trajectory_keyframes_;  // all keyframes (backbone + attitude sub-keyframes)
+    std::vector<double> cum_path_len_;
     std::vector<LoopCandidate> candidates_;
+    std::vector<LoopCandidate> pending_loops_;
 
     AsyncMessageProcess<Keyframe::Ptr> kf_thread_;
 
@@ -90,8 +101,10 @@ class LoopClosing {
     Mat6d info_loops_ = Mat6d::Identity();   // 回环帧的信息矩阵
 
     std::vector<std::shared_ptr<miao::VertexSE3>> kf_vert_;
+    std::vector<std::shared_ptr<miao::EdgeSE3>> edge_odom_;
     std::vector<std::shared_ptr<miao::EdgeSE3>> edge_loops_;
 
+    size_t finalized_kf_count_ = 0;
     LoopClosedCallback loop_cb_;
 };
 
