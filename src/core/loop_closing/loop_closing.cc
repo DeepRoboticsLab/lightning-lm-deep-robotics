@@ -209,7 +209,10 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
 
     auto submap_kf1 = build_submap(kf1->GetID(), true);
 
-    CloudPtr submap_kf2 = kf2->GetCloud();
+    // Use the same local neighborhood for both sides. A single scan gives the
+    // source far fewer geometric constraints than the target submap and often
+    // rejects valid revisits, especially after long-term z drift.
+    auto submap_kf2 = build_submap(kf2->GetID(), false);
 
     if (submap_kf1->empty() || submap_kf2->empty()) {
         c.ndt_score_ = 0;
