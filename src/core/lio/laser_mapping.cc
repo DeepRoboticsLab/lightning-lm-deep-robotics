@@ -384,8 +384,14 @@ void LaserMapping::ProcessPointCloud2(const sensor_msgs::msg::PointCloud2::Share
             scan_count_++;
             double timestamp = ToSec(msg->header.stamp);
             if (timestamp < last_timestamp_lidar_) {
-                LOG(ERROR) << "lidar loop back, dt: " << timestamp - last_timestamp_lidar_;
-                return;
+                // LibraryF sensor stamps jitter backwards a few ms; treat small
+                // jitter as clamp-forward instead of discarding whole scans.
+                if (last_timestamp_lidar_ - timestamp <= 0.02) {
+                    timestamp = last_timestamp_lidar_;
+                } else {
+                    LOG(ERROR) << "lidar loop back, dt: " << timestamp - last_timestamp_lidar_;
+                    return;
+                }
             }
 
             LOG(INFO) << "get cloud at " << std::setprecision(14) << timestamp
