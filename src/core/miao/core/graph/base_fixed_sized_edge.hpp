@@ -11,9 +11,20 @@
 #include "utils/tuple_tools.h"
 #include "vertex.h"
 
+#include <array>
+#include <cstdint>
+#include <mutex>
+
 #include <glog/logging.h>
 
 namespace lightning::miao {
+
+namespace detail {
+inline std::array<std::mutex, 64> &HessianBlockStripes() {
+    static std::array<std::mutex, 64> stripes;
+    return stripes;
+}
+}  // namespace detail
 
 template <int D, typename E, typename... VertexTypes>
 template <int N>
@@ -122,19 +133,28 @@ void BaseFixedSizedEdge<D, E, VertexTypes...>::CopyEdgeHessianM() {
     assert(fromId < toId && "Index mixed up");
     constexpr auto K = internal::PairToIndex(fromId, toId);
 
+    auto accumulate_block = [](double *dst, const double *src, Eigen::Index count) {
+        auto &stripes = detail::HessianBlockStripes();
+        const size_t stripe_idx = (reinterpret_cast<std::uintptr_t>(dst) >> 6) & (stripes.size() - 1);
+        std::lock_guard<std::mutex> lock(stripes[stripe_idx]);
+        for (Eigen::Index i = 0; i < count; ++i) {
+            dst[i] += src[i];
+        }
+    };
+
     if (hessian_row_major_[K]) {
         auto &h = std::get<K>(hessian_tuple_trans_);
         if (h.hessian_in_solver_ == nullptr) {
             return;
         }
-        memcpy(h.hessian_in_solver_, h.hessian_.data(), sizeof(double) * h.hessian_.rows() * h.hessian_.cols());
+        accumulate_block(h.hessian_in_solver_, h.hessian_.data(), h.hessian_.rows() * h.hessian_.cols());
         h.hessian_.setZero();
     } else {
         auto &h = std::get<K>(hessian_tuple_);
         if (h.hessian_in_solver_ == nullptr) {
             return;
         }
-        memcpy(h.hessian_in_solver_, h.hessian_.data(), sizeof(double) * h.hessian_.rows() * h.hessian_.cols());
+        accumulate_block(h.hessian_in_solver_, h.hessian_.data(), h.hessian_.rows() * h.hessian_.cols());
         h.hessian_.setZero();
     }
 }

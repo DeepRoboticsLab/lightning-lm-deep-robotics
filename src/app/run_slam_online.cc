@@ -4,6 +4,7 @@
 #include "io/yaml_io.h"
 #include "core/system/slam.h"
 #include "utils/console.h"
+#include "utils/cpu_budget.h"
 
 DEFINE_string(config, "config/m20_pro.yaml", "Sensor configuration YAML (M20 Pro or Mid360)");
 DEFINE_string(map_name, "new_map", "Name of the mapping session");
@@ -18,7 +19,7 @@ int main(int argc, char** argv) {
     std::unique_ptr<lightning::console::Session> terminal;
     try {
         terminal = std::make_unique<lightning::console::Session>("Mapping", true);
-        tbb::global_control parallelism(tbb::global_control::max_allowed_parallelism, 4);
+        tbb::global_control parallelism(tbb::global_control::max_allowed_parallelism, lightning::MappingThreads());
         rclcpp::init(argc, argv);
         lightning::YAML_IO yaml(FLAGS_config);
         lightning::SlamSystem::Options options;

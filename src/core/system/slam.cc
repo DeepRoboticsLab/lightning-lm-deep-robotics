@@ -12,6 +12,7 @@
 #include "wrapper/ros_utils.h"
 #include "wrapper/online_visualization.h"
 #include "utils/console.h"
+#include "utils/timer.h"
 #include "wrapper/slam_recorder.h"
 
 #include <yaml-cpp/yaml.h>
@@ -44,6 +45,9 @@ bool SlamSystem::Init(const std::string& yaml_path) {
         LOG(INFO) << "slam with loop closing";
         LoopClosing::Options options;
         options.online_mode_ = options_.online_mode_;
+        if (options_.online_mode_) {
+            options.sensor_wait_ms_ = [this] { return sensor_queue_.GetStats().oldest_ms; };
+        }
         lc_ = std::make_shared<LoopClosing>(options);
         lc_->Init(yaml_path);
     }
@@ -143,9 +147,18 @@ bool SlamSystem::Init(const std::string& yaml_path) {
 
 SlamSystem::~SlamSystem() {
     sensor_queue_.Quit();
+    if (options_.online_mode_) {
+        const auto stats = sensor_queue_.GetStats();
+        LOG(INFO) << "sensor queue: high_water=" << stats.high_water << ", dropped=" << stats.dropped
+                  << ", max_wait_ms=" << stats.max_wait_ms;
+    }
     FinishRecording();
     LOG(INFO) << "SLAM input: lidar=" << lidar_messages_ << ", imu=" << imu_messages_;
-    if (lc_) lc_->WaitUntilIdle();
+    if (lc_) {
+        lc_->WaitUntilIdle();
+        lc_->Finalize();
+    }
+    Timer::PrintAll();
     if (ui_) {
         ui_->Quit();
     }
@@ -178,7 +191,10 @@ void SlamSystem::SaveMap(const SaveMapService::Request::SharedPtr request,
 
 bool SlamSystem::SaveMap(const std::string& path) {
     sensor_queue_.WaitUntilIdle();
-    if (lc_) lc_->WaitUntilIdle();
+    if (lc_) {
+        lc_->WaitUntilIdle();
+        lc_->Finalize();
+    }
     if (lio_->GetAllKeyframes().empty()) {
         LOG(ERROR) << "No keyframes to save; provide LiDAR and IMU data first";
         return false;

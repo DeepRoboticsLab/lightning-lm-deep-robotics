@@ -26,6 +26,10 @@ class Keyframe {
     }
 
     unsigned long GetID() const { return id_; }
+    unsigned long GetGraphID() const { return graph_id_; }
+    void SetGraphID(unsigned long gid) { graph_id_ = gid; }
+    bool IsBackbone() const { return is_backbone_; }
+    void SetBackbone(bool is_backbone) { is_backbone_ = is_backbone; }
     CloudPtr GetCloud() const { return cloud_; }
 
     SE3 GetLIOPose() {
@@ -63,6 +67,8 @@ class Keyframe {
 
    protected:
     unsigned long id_ = 0;
+    unsigned long graph_id_ = 0;
+    bool is_backbone_ = true;
 
     double timestamp_ = 0;
     CloudPtr cloud_ = nullptr;  /// 降采样之后的点云

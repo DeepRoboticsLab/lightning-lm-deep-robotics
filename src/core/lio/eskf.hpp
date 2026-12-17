@@ -93,7 +93,10 @@ class ESKF {
     void Predict(const double& dt, const ProcessNoiseType& Q, const Vec3d& gyro, const Vec3d& acce);
 
     /// 自定义模型更新
-    void Update(ObsType obs, const double& R);
+    bool Update(ObsType obs, const double& R);
+
+    // Move the prediction epoch across an interval with no inertial observations.
+    void PredictGap(double dt, const Vec3d& body_rate);
 
     // accessors
     const NavState& GetX() const { return x_; }

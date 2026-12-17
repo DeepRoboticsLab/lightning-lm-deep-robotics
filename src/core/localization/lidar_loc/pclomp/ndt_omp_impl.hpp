@@ -148,6 +148,7 @@ void pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeTran
   score = computeDerivatives(score_gradient, hessian, output, p);
 
   while (!converged_) {
+    if (abort_ && abort_()) return;
     // Store previous transformation
     previous_transformation_ = transformation_;
 
@@ -215,6 +216,7 @@ void pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeTran
     delta_p.normalize();
     delta_p_norm = computeStepLengthMT(p, delta_p, delta_p_norm, step_size_, transformation_epsilon_ / 2, score,
                                        score_gradient, hessian, output);
+    if (abort_ && abort_()) return;
     delta_p *= delta_p_norm;
 
     transformation_ = (Eigen::Translation<float, 3>(static_cast<float>(delta_p(0)), static_cast<float>(delta_p(1)),
@@ -890,6 +892,7 @@ double pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeSt
   // Equation 1.1, and curvature condition, Equation 1.2 [More, Thuente 1994]
   while (!interval_converged && step_iterations < max_step_iterations &&
          !(psi_t <= 0 /*Sufficient Decrease*/ && d_phi_t <= -nu * d_phi_0 /*Curvature Condition*/)) {
+    if (abort_ && abort_()) return 0.0;
     // Use auxilary function if interval I is not closed
     if (open_interval) {
       a_t = trialValueSelectionMT(a_l, f_l, g_l, a_u, f_u, g_u, a_t, psi_t, d_psi_t);

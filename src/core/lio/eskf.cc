@@ -6,6 +6,28 @@
 
 namespace lightning {
 
+void ESKF::PredictGap(double dt, const Vec3d& body_rate) {
+    if (dt <= 0 || !std::isfinite(dt)) return;
+    // No measured acceleration. A long gap gives an uncertain initial guess
+    // for scan matching, never an observation of motion or a bias update.
+    const double horizon = std::min(dt, 5.0);
+    x_.pos_ += horizon * x_.vel_;
+    const SO3 rotation = SO3::exp(horizon * body_rate);
+    x_.rot_ *= rotation;
+    x_.timestamp_ += dt;
+    CovType F = CovType::Identity();
+    F.block<3, 3>(0, 12).diagonal().setConstant(horizon);
+    F.block<3, 3>(3, 3) = rotation.inverse().matrix();
+    P_ = F * P_ * F.transpose();
+    // White acceleration and angular-rate uncertainty over the missing interval.
+    const double q = 0.5 * horizon;
+    P_.block<3, 3>(0, 0).diagonal().array() += q * horizon * horizon / 3.0;
+    P_.block<3, 3>(0, 12).diagonal().array() += q * horizon * 0.5;
+    P_.block<3, 3>(12, 0).diagonal().array() += q * horizon * 0.5;
+    P_.block<3, 3>(12, 12).diagonal().array() += q;
+    P_.block<3, 3>(3, 3).diagonal().array() += 0.02 * horizon;
+}
+
 void ESKF::Predict(const double& dt, const ESKF::ProcessNoiseType& Q, const Vec3d& gyro, const Vec3d& acce) {
     Eigen::Matrix<double, 24, 1> f_ = x_.get_f(gyro, acce);  // 调用get_f 获取 速度 角速度 加速度
     Eigen::Matrix<double, 24, 23> f_x_ = x_.df_dx(acce);
@@ -108,7 +130,7 @@ void ESKF::Predict(const double& dt, const ESKF::ProcessNoiseType& Q, const Vec3
  * @param obs
  * @param R
  */
-void ESKF::Update(ESKF::ObsType obs, const double& R) {
+bool ESKF::Update(ESKF::ObsType obs, const double& R) {
     custom_obs_model_.valid_ = true;
     custom_obs_model_.converge_ = true;
 
@@ -121,14 +143,17 @@ void ESKF::Update(ESKF::ObsType obs, const double& R) {
 
     NavState start_x = x_;  // 迭代的起点
     NavState last_x = x_;
+    auto reject = [&]() {
+        x_ = start_x;
+        P_ = P_propagated;
+        return false;
+    };
 
     int converged_times = 0;
     double last_lidar_res = 0;
 
     double init_res = 0.0;
-    static double iterated_num = 0;
-    static double update_num = 0;
-    update_num += 1;
+    if (!(R > 0.0) || !std::isfinite(R)) return reject();
     for (int i = -1; i < maximum_iter_; i++) {
         custom_obs_model_.valid_ = true;
 
@@ -146,15 +171,15 @@ void ESKF::Update(ESKF::ObsType obs, const double& R) {
             bias_obs_func_(x_, custom_obs_model_);
         }
 
+        if (!custom_obs_model_.valid_ || custom_obs_model_.residual_.size() == 0 ||
+            !custom_obs_model_.residual_.allFinite() || !custom_obs_model_.h_x_.allFinite()) {
+            return reject();
+        }
+
         if (use_aa_ && i > -1 && (obs == ObsType::LIDAR || obs == ObsType::WHEEL_SPEED_AND_LIDAR) &&
             custom_obs_model_.lidar_residual_mean_ >= last_lidar_res * 1.01) {
             x_ = last_x;
-            break;
-        }
-        iterated_num += 1;
-
-        if (!custom_obs_model_.valid_) {
-            continue;
+            return true;
         }
 
         if (i == -1) {
@@ -247,12 +272,7 @@ void ESKF::Update(ESKF::ObsType obs, const double& R) {
         // dx = Kr + (KH-I) dx
         dx_current = K_r + (K_H - Eigen::Matrix<double, 23, 23>::Identity()) * dx_current;
 
-        // check nan
-        for (int j = 0; j < 23; ++j) {
-            if (std::isnan(dx_current(j, 0))) {
-                return;
-            }
-        }
+        if (!dx_current.allFinite()) return reject();
 
         if (!use_aa_) {
             x_ = x_.boxplus(dx_current);
@@ -266,10 +286,14 @@ void ESKF::Update(ESKF::ObsType obs, const double& R) {
                 // 利用AA计算dx from start
                 auto dx_all = x_.boxminus(start_x);
                 auto new_dx_all = aa_.compute(dx_all);
+                if (!new_dx_all.allFinite()) return reject();
                 x_ = start_x.boxplus(new_dx_all);
             }
         }
 
+        if (!x_.pos_.allFinite() || !x_.vel_.allFinite() || !x_.rot_.matrix().allFinite() ||
+            !x_.bg_.allFinite() || !x_.ba_.allFinite() || !x_.grav_.vec_.allFinite() ||
+            !x_.offset_t_lidar_.allFinite() || !x_.offset_R_lidar_.matrix().allFinite()) return reject();
         last_x = x_;
 
         // update last res
@@ -347,9 +371,11 @@ void ESKF::Update(ESKF::ObsType obs, const double& R) {
 
             P_ = L_ - K_H.block<23, 12>(0, 0) * P_.template block<12, 23>(0, 0);
 
-            break;
+            if (!P_.allFinite()) return reject();
+            return true;
         }
     }
+    return reject();
 }
 
 }  // namespace lightning

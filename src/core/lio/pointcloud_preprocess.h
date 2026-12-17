@@ -42,6 +42,7 @@ class PointCloudPreprocess {
     float &TimeScale() { return time_scale_; }
     LidarType GetLidarType() const { return lidar_type_; }
     void SetLidarType(LidarType lt) { lidar_type_ = lt; }
+    bool HasRealPointTimestamps() const { return has_real_point_timestamps_; }
 
    private:
     void RoboSenseHandler(const sensor_msgs::msg::PointCloud2 ::SharedPtr &msg);
@@ -55,6 +56,7 @@ class PointCloudPreprocess {
     double blind_ = 0.01;
     float time_scale_ = 1e-3;
     bool given_offset_time_ = false;
+    bool has_real_point_timestamps_ = false;
 };
 }  // namespace lightning
 

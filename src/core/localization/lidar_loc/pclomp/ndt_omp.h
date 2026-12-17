@@ -41,6 +41,7 @@
 #ifndef PCL_REGISTRATION_NDT_OMP_H_
 #define PCL_REGISTRATION_NDT_OMP_H_
 
+#include <functional>
 #include <pcl/registration/registration.h>
 #include <unsupported/Eigen/NonLinearOptimization>
 
@@ -98,6 +99,7 @@ class NormalDistributionsTransform : public pcl::Registration<PointSource, Point
   virtual ~NormalDistributionsTransform() {}
 
   void setNumThreads(int n) { num_threads_ = n; }
+  void setAbortPredicate(std::function<bool()> abort) { abort_ = std::move(abort); }
 
   /** \brief Provide a pointer to the input target (e.g., the point cloud that we want to align the input source to).
    * \param[in] cloud the input point cloud target
@@ -470,6 +472,7 @@ class NormalDistributionsTransform : public pcl::Registration<PointSource, Point
   //      Eigen::Matrix<double, 18, 6> point_hessian_;
 
   int num_threads_;
+  std::function<bool()> abort_;
 
   bool mask_xyz_;
   bool mask_xy_;

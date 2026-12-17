@@ -38,7 +38,11 @@ class EdgeSE3 : public BaseBinaryEdge<6, SE3, VertexSE3, VertexSE3> {
 
         SE3 delta = measurement_.inverse() * T12;
         error_.head<3>() = delta.translation();
-        error_.tail<3>() = delta.so3().unit_quaternion().coeffs().head<3>();
+        auto q = delta.so3().unit_quaternion();
+        if (q.w() < 0.0) {
+            q.coeffs() = -q.coeffs();
+        }
+        error_.tail<3>() = q.coeffs().head<3>();
     }
 };
 

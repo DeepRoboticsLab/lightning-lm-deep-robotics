@@ -5,6 +5,7 @@
 #pragma once
 
 #include <glog/logging.h>
+#include <chrono>
 #include <condition_variable>
 #include <functional>
 #include <limits>
@@ -53,6 +54,18 @@ class AsyncMessageProcess {
     void Quit();
     void WaitUntilIdle();
 
+    struct Stats {
+        size_t dropped = 0, high_water = 0;
+        double oldest_ms = 0, max_wait_ms = 0;
+    };
+
+    Stats GetStats() {
+        UL lock(mutex_);
+        Stats stats = stats_;
+        if (!msg_buffer_.empty()) stats.oldest_ms = WaitMs(msg_buffer_.front());
+        return stats;
+    }
+
     /// 清空跳帧计数器，下一个数据会立即执行
     void CleanSkipCnt();
 
@@ -70,7 +83,12 @@ class AsyncMessageProcess {
     std::condition_variable cv_msg_;
     std::condition_variable cv_idle_;
     bool processing_ = false;
-    struct Entry { T message; size_t bytes; };
+    using Clock = std::chrono::steady_clock;
+    struct Entry { T message; size_t bytes; Clock::time_point arrival; };
+    static double WaitMs(const Entry& entry) {
+        return std::chrono::duration<double, std::milli>(Clock::now() - entry.arrival).count();
+    }
+    Stats stats_;
     std::deque<Entry> msg_buffer_;
     size_t queued_bytes_ = 0;
     size_t max_bytes_ = std::numeric_limits<size_t>::max();
@@ -116,6 +134,7 @@ void AsyncMessageProcess<T>::ProcLoop() {
         auto entry = std::move(msg_buffer_.front());
         msg_buffer_.pop_front();
         queued_bytes_ -= entry.bytes;
+        stats_.max_wait_ms = std::max(stats_.max_wait_ms, WaitMs(entry));
         processing_ = true;
         lock.unlock();
 
@@ -142,6 +161,7 @@ void AsyncMessageProcess<T>::AddMessage(const T& msg, size_t bytes) {
     }
 
     if (bytes > max_bytes_ || max_size_ == 0) {
+        ++stats_.dropped;
         LOG(ERROR) << name_ << " queue overflow: message exceeds queue limit";
         return;
     }
@@ -154,7 +174,9 @@ void AsyncMessageProcess<T>::AddMessage(const T& msg, size_t bytes) {
     }
     if (dropped) LOG(ERROR) << name_ << " queue overflow: dropped " << dropped
                             << " oldest messages; reduce input rate or processing load";
-    msg_buffer_.push_back({msg, bytes});
+    stats_.dropped += dropped;
+    msg_buffer_.push_back({msg, bytes, Clock::now()});
+    stats_.high_water = std::max(stats_.high_water, msg_buffer_.size());
     queued_bytes_ += bytes;
     cv_msg_.notify_one();
 }

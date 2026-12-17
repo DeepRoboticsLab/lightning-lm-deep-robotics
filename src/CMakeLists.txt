@@ -10,6 +10,7 @@ add_library(${PROJECT_NAME}.libs SHARED
         core/lightning_math.cc
         core/lio/eskf.cc
         core/lio/laser_mapping.cc
+        core/lio/scan_recovery.cc
         core/lio/pointcloud_preprocess.cc
         core/loop_closing/loop_closing.cc
 
