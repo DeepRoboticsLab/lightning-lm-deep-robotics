@@ -7,6 +7,8 @@
 #include <chrono>
 #include <cmath>
 #include <limits>
+#include <queue>
+#include <utility>
 #include <vector>
 #include "common/keyframe.h"
 #include "common/loop_candidate.h"
@@ -182,13 +184,19 @@ void LoopClosing::HandleKF(Keyframe::Ptr kf) {
     cur_kf_ = kf;
     if (all_keyframes_.empty()) {
         kf_arc_lengths_.push_back(0.0);
+        cur_kf_->SetOptPose(cur_kf_->GetLIOPose());
     } else {
-        double step = (kf->GetLIOPose().translation() - all_keyframes_.back()->GetLIOPose().translation()).norm();
+        auto prev_kf = all_keyframes_.back();
+        double step = (kf->GetLIOPose().translation() - prev_kf->GetLIOPose().translation()).norm();
         kf_arc_lengths_.push_back(kf_arc_lengths_.back() + step);
+        // Re-propagate OptPose from the latest backend-optimized keyframe so online async
+        // queueing never feeds stale pre-loop-closure poses into detection or graph init.
+        SE3 delta = prev_kf->GetLIOPose().inverse() * kf->GetLIOPose();
+        cur_kf_->SetOptPose(prev_kf->GetOptPose() * delta);
     }
     all_keyframes_.emplace_back(kf);
 
-    DetectLoopCandidates();
+    DetectLoopCandidates(false);
 
     if (options_.verbose_) {
         LOG(INFO) << "lc: get kf " << cur_kf_->GetID() << " candi: " << candidates_.size();
@@ -200,7 +208,80 @@ void LoopClosing::HandleKF(Keyframe::Ptr kf) {
     last_kf_ = kf;
 }
 
-void LoopClosing::DetectLoopCandidates() {
+void LoopClosing::Finalize() {
+    WaitUntilIdle();
+    if (all_keyframes_.empty() || !cur_kf_) {
+        return;
+    }
+
+    bool ran_final_opt = false;
+    if (all_keyframes_.size() > static_cast<size_t>(options_.closest_id_th_) &&
+        cur_kf_ != last_loop_kf_ && cur_kf_ != last_attempt_kf_) {
+        DetectLoopCandidates(true);
+        if (!candidates_.empty()) {
+            LOG(INFO) << "lc finalize: checking tail kf " << cur_kf_->GetID()
+                      << " candi: " << candidates_.size();
+            ComputeLoopCandidates();
+            if (!candidates_.empty()) {
+                OptimizeGraph(true);
+                ran_final_opt = true;
+            }
+        }
+    }
+
+    if (!ran_final_opt && !edge_loops_.empty() && !options_.optimize_on_every_keyframe_) {
+        candidates_.clear();
+        OptimizeGraph(true);
+    }
+}
+
+std::vector<double> LoopClosing::ComputeGraphArcDistances(int src_id) const {
+    const int n = static_cast<int>(all_keyframes_.size());
+    std::vector<double> dist(n, std::numeric_limits<double>::infinity());
+    if (src_id < 0 || src_id >= n) {
+        return dist;
+    }
+
+    std::vector<std::vector<std::pair<int, double>>> adj(n);
+    for (int i = 0; i + 1 < n; ++i) {
+        double w = std::max(0.0, kf_arc_lengths_[i + 1] - kf_arc_lengths_[i]);
+        adj[i].emplace_back(i + 1, w);
+        adj[i + 1].emplace_back(i, w);
+    }
+    for (const auto& e : edge_loops_) {
+        if (e->Level() != 0) {
+            continue;
+        }
+        int u = e->GetVertex(0)->GetId();
+        int v = e->GetVertex(1)->GetId();
+        if (u >= 0 && u < n && v >= 0 && v < n) {
+            adj[u].emplace_back(v, 0.0);
+            adj[v].emplace_back(u, 0.0);
+        }
+    }
+
+    using State = std::pair<double, int>;
+    std::priority_queue<State, std::vector<State>, std::greater<State>> pq;
+    dist[src_id] = 0.0;
+    pq.emplace(0.0, src_id);
+    while (!pq.empty()) {
+        auto [d, u] = pq.top();
+        pq.pop();
+        if (d > dist[u]) {
+            continue;
+        }
+        for (const auto& [v, w] : adj[u]) {
+            double nd = d + w;
+            if (nd < dist[v]) {
+                dist[v] = nd;
+                pq.emplace(nd, v);
+            }
+        }
+    }
+    return dist;
+}
+
+void LoopClosing::DetectLoopCandidates(bool ignore_cooldown) {
     candidates_.clear();
 
     auto& kfs_mapping = all_keyframes_;
@@ -208,20 +289,20 @@ void LoopClosing::DetectLoopCandidates() {
         return;
     }
 
-    const int eff_loop_gap = std::min(options_.loop_kf_gap_, 10);
-    if (last_loop_kf_ && (int(cur_kf_->GetID()) - int(last_loop_kf_->GetID())) < eff_loop_gap) {
-        return;
-    }
-    if (last_attempt_kf_ && int(cur_kf_->GetID()) - int(last_attempt_kf_->GetID()) < options_.loop_retry_kf_gap_) {
-        return;
+    if (!ignore_cooldown) {
+        const int eff_loop_gap = std::min(options_.loop_kf_gap_, 10);
+        if (last_loop_kf_ && (int(cur_kf_->GetID()) - int(last_loop_kf_->GetID())) < eff_loop_gap) {
+            return;
+        }
+        if (last_attempt_kf_ && int(cur_kf_->GetID()) - int(last_attempt_kf_->GetID()) < options_.loop_retry_kf_gap_) {
+            return;
+        }
     }
 
     const int cur_id = static_cast<int>(cur_kf_->GetID());
     const double cur_arc = kf_arc_lengths_[cur_id];
     const Vec3d cur_p = cur_kf_->GetOptPose().translation();
-
-    const double open_arc = last_loop_kf_ ? (cur_arc - kf_arc_lengths_[last_loop_kf_->GetID()]) : cur_arc;
-    const double eff_range = std::min(options_.max_range_, open_arc < 200.0 ? 25.0 : 40.0);
+    cur_graph_dists_ = ComputeGraphArcDistances(cur_id);
 
     int best_id = -1;
     double best_dist = std::numeric_limits<double>::infinity();
@@ -245,14 +326,20 @@ void LoopClosing::DetectLoopCandidates() {
             break;
         }
 
+        double graph_arc = (kf_id >= 0 && kf_id < static_cast<int>(cur_graph_dists_.size()) &&
+                            std::isfinite(cur_graph_dists_[kf_id]))
+                               ? cur_graph_dists_[kf_id]
+                               : (cur_arc - kf_arc_lengths_[kf_id]);
+        double eff_range = std::min(options_.max_range_, graph_arc < 200.0 ? 25.0 : 40.0);
+
         Vec3d dt = kf->GetOptPose().translation() - cur_p;
         double t2d = dt.head<2>().norm();
         if (t2d >= eff_range) {
             continue;
         }
 
-        double arc_dist = cur_arc - kf_arc_lengths_[kf_id];
-        if (arc_dist < std::max(2.0 * t2d, 25.0)) {
+        double raw_arc = cur_arc - kf_arc_lengths_[kf_id];
+        if (raw_arc < std::max(2.0 * t2d, 25.0)) {
             continue;
         }
 
@@ -324,20 +411,21 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
     auto kf1 = all_keyframes_.at(idx1);
     auto kf2 = all_keyframes_.at(idx2);
 
-    const double open_arc = last_loop_kf_
-        ? (kf_arc_lengths_[idx2] - kf_arc_lengths_[last_loop_kf_->GetID()])
-        : (kf_arc_lengths_[idx2] - kf_arc_lengths_[idx1]);
+    const double graph_arc =
+        (idx1 >= 0 && idx1 < static_cast<int>(cur_graph_dists_.size()) && std::isfinite(cur_graph_dists_[idx1]))
+            ? cur_graph_dists_[idx1]
+            : (kf_arc_lengths_[idx2] - kf_arc_lengths_[idx1]);
 
     // Build target submap in kf1's local frame using current OptPose,
     // strictly excluding any keyframe near kf2 to eliminate temporal self-matching.
+    // Near the start of a trajectory (idx1 < target_half), shift the window forward
+    // so boundary keyframes (e.g., return-to-origin at idx1 == 0) keep full submap coverage.
     const SE3 T_w1_inv = kf1->GetOptPose().inverse();
     CloudPtr submap_kf1(new PointCloudType);
     const int target_half = 14;
-    for (int d = -target_half; d <= target_half; d += 2) {
-        int id = idx1 + d;
-        if (id < 0 || id >= static_cast<int>(all_keyframes_.size())) {
-            continue;
-        }
+    const int win_start = std::max(0, idx1 - target_half);
+    const int win_end = std::min(static_cast<int>(all_keyframes_.size()) - 1, win_start + 2 * target_half);
+    for (int id = win_start; id <= win_end; id += 2) {
         if (idx2 - id < min_sep) {
             continue;
         }
@@ -383,9 +471,12 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
     Mat4f T12 = T12_init.matrix().cast<float>();
 
     // Stage 1: Adaptive coarse-to-fine NDT from current OptPose estimate
+    const double init_xy = T12_init.translation().head<2>().norm();
     std::vector<std::pair<double, float>> ndt_stages;
-    if (open_arc < 100.0) {
+    if (graph_arc < 100.0 && init_xy < 6.0) {
         ndt_stages = {{3.0, 0.35f}, {1.0, 0.15f}};
+    } else if (init_xy > 8.0) {
+        ndt_stages = {{10.0, 0.8f}, {5.0, 0.5f}, {2.0, 0.25f}, {1.0, 0.15f}};
     } else {
         ndt_stages = {{5.0, 0.5f}, {2.0, 0.25f}, {1.0, 0.15f}};
     }
@@ -396,10 +487,10 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
     // (e.g., 5 Hz skip_lidar_num=2 routes where |dz| > 5m exceeds standard NDT Z basin).
     // Preserves full 3D estimation and makes zero flat-ground assumptions.
     double dz_cloud = 0.0;
-    const double max_shift_z = std::clamp(0.045 * open_arc + 1.5, 2.0, 30.0);
+    const double max_shift_z = std::clamp(0.045 * graph_arc + 1.5, 2.0, 30.0);
     if (EstimateCloudVerticalOffset(submap_kf1, submap_kf2, T12_init.matrix().cast<float>(), dz_cloud)) {
         if (std::abs(dz_cloud) > 1.5 && std::abs(dz_cloud) <= max_shift_z &&
-            (ndt_score_1m <= options_.ndt_score_th_ || (open_arc > 150.0 && std::abs(dz_cloud) > 3.0))) {
+            (ndt_score_1m <= options_.ndt_score_th_ || (graph_arc > 150.0 && std::abs(dz_cloud) > 3.0))) {
             Mat4f T12_z = T12_init.matrix().cast<float>();
             T12_z(2, 3) += static_cast<float>(dz_cloud);
             std::vector<std::pair<double, float>> z_stages = {{8.0, 0.6f}, {4.0, 0.4f}, {2.0, 0.25f}, {1.0, 0.15f}};
@@ -485,9 +576,9 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
     Vec3d z_after = T12_final.so3() * Vec3d::UnitZ();
     const double tilt_diff_deg = std::acos(std::clamp(z_before.dot(z_after), -1.0, 1.0)) * 180.0 / M_PI;
 
-    const double max_shift_xy = std::clamp(0.03 * open_arc + 2.0, 3.0, 14.0);
-    const double max_tilt = std::clamp(0.010 * open_arc + 2.5, 3.5, 12.0);
-    const double max_rot = std::clamp(0.04 * open_arc + 10.0, 12.0, 25.0);
+    const double max_shift_xy = std::clamp(0.05 * graph_arc + 1.5, 3.0, 14.0);
+    const double max_tilt = std::clamp(0.010 * graph_arc + 2.5, 3.5, 12.0);
+    const double max_rot = std::clamp(0.035 * graph_arc + 7.5, 10.0, 14.5);
 
     LOG(INFO) << "lc verify " << idx1 << "->" << idx2 << ": ndt=" << ndt_score_1m
               << ", inlier=" << inlier_ratio << ", rmse=" << inlier_rmse
@@ -495,9 +586,13 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
               << ", d_z=" << d_z << "/" << max_shift_z
               << ", tilt=" << tilt_diff_deg << "/" << max_tilt
               << ", rot=" << d_rot_deg << "/" << max_rot
-              << ", open_arc=" << open_arc;
+              << ", graph_arc=" << graph_arc;
 
+    const bool large_jump = (d_xy > 11.0 || d_rot_deg > 10.0);
+    const bool long_loop = (graph_arc > 200.0);
     if (inlier_ratio < 0.55 || inlier_rmse > 0.30 ||
+        (long_loop && (ndt_score_1m < 0.80 || inlier_ratio < 0.60)) ||
+        (large_jump && (inlier_ratio < 0.72 || inlier_rmse > 0.22)) ||
         d_xy > max_shift_xy || d_z > max_shift_z ||
         tilt_diff_deg > max_tilt || d_rot_deg > max_rot) {
         c.ndt_score_ = 0.0;
@@ -508,7 +603,7 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
     c.Tij_ = T12_final;
 }
 
-void LoopClosing::PoseOptimization() {
+void LoopClosing::AddKeyframeToGraph() {
     auto v = std::make_shared<miao::VertexSE3>();
     v->SetId(cur_kf_->GetID());
     v->SetEstimate(cur_kf_->GetOptPose());
@@ -544,7 +639,9 @@ void LoopClosing::PoseOptimization() {
         e->SetInformation(Mat1d::Identity() * 1.0 / (options_.height_noise_ * options_.height_noise_));
         optimizer_->AddEdge(e);
     }
+}
 
+void LoopClosing::OptimizeGraph(bool force_optimize) {
     double max_new_init_disp = 0.0;
     std::vector<std::shared_ptr<miao::EdgeSE3>> new_loop_edges;
     for (auto& c : candidates_) {
@@ -573,7 +670,7 @@ void LoopClosing::PoseOptimization() {
         return;
     }
 
-    if (candidates_.empty()) {
+    if (candidates_.empty() && !force_optimize) {
         if (!options_.optimize_on_every_keyframe_ || edge_loops_.empty()) {
             return;
         }
@@ -586,10 +683,10 @@ void LoopClosing::PoseOptimization() {
     before_solve.reserve(kf_vert_.size());
     for (const auto& vertex : kf_vert_) before_solve.push_back(vertex->Estimate());
 
-    // Graduated Non-Convexity (GNC) for large open-loop closures (e.g. >3m drift on 5Hz routes):
+    // Graduated Non-Convexity (GNC) for medium/large open-loop closures (>0.5m drift):
     // relax the graph smoothly with a wider kernel first, then tighten to strict rk_loop_th_
     // before outlier rejection so true long-range closures converge instead of being crushed.
-    if (!new_loop_edges.empty() && max_new_init_disp > 3.0) {
+    if (!new_loop_edges.empty() && max_new_init_disp > 0.5) {
         const double inv_var = 1.0 / (options_.loop_trans_noise_ * options_.loop_trans_noise_);
         const double coarse_delta = std::max(options_.rk_loop_th_ * 4.0, 0.25 * max_new_init_disp * max_new_init_disp * inv_var);
         for (auto& e : new_loop_edges) {
@@ -659,6 +756,11 @@ void LoopClosing::PoseOptimization() {
     }
 
     LOG(INFO) << "optimize finished, loops: " << edge_loops_.size();
+}
+
+void LoopClosing::PoseOptimization() {
+    AddKeyframeToGraph();
+    OptimizeGraph(false);
 }
 
 }  // namespace lightning

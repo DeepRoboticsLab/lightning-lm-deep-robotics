@@ -34,7 +34,7 @@ class LoopClosing {
 
         /// 图优化权重 (EdgeSE3 rotation error uses half-angle q_xyz = 0.5*theta)
         double motion_trans_noise_ = 0.08;              // 位移权重
-        double motion_rot_noise_ = 0.75 * M_PI / 180.0; // 旋转权重 (~1.5 deg/KF actual)
+        double motion_rot_noise_ = 0.15 * M_PI / 180.0; // 旋转权重 (~0.3 deg/KF actual; prevents long-arm cantilever bending)
 
         double loop_trans_noise_ = 0.08;                // 位移权重 (NDT+GICP 6-DoF)
         double loop_rot_noise_ = 0.5 * M_PI / 180.0;    // 旋转权重 (~1.0 deg actual)
@@ -54,6 +54,8 @@ class LoopClosing {
     /// 向回环中添加一个关键帧
     void AddKF(Keyframe::Ptr kf);
     void WaitUntilIdle() { kf_thread_.WaitUntilIdle(); }
+    /// Drain any tail-end loop closure and ensure final graph poses are synced before SaveMap.
+    void Finalize();
 
     /// 如果检测到新地回环并发生了优化，则调用回调
     using LoopClosedCallback = std::function<void()>;
@@ -62,7 +64,8 @@ class LoopClosing {
    protected:
     void HandleKF(Keyframe::Ptr kf);
 
-    void DetectLoopCandidates();
+    std::vector<double> ComputeGraphArcDistances(int src_id) const;
+    void DetectLoopCandidates(bool ignore_cooldown = false);
 
     /// 计算回环候选位姿
     void ComputeLoopCandidates();
@@ -71,6 +74,8 @@ class LoopClosing {
     void ComputeForCandidate(LoopCandidate& c);
 
     /// 优化位姿
+    void AddKeyframeToGraph();
+    void OptimizeGraph(bool force_optimize = false);
     void PoseOptimization();
 
     Options options_;
@@ -81,6 +86,7 @@ class LoopClosing {
     Keyframe::Ptr cur_kf_ = nullptr;
     std::vector<Keyframe::Ptr> all_keyframes_;
     std::vector<double> kf_arc_lengths_;
+    std::vector<double> cur_graph_dists_;
     std::vector<LoopCandidate> candidates_;
 
     AsyncMessageProcess<Keyframe::Ptr> kf_thread_;
