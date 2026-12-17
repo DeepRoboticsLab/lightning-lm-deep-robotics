@@ -196,9 +196,11 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
     Vec3d gyro = Vec3d::Zero();
 
     if (use_imu_filter_) {
-        for (auto &imu : v_imu) {
-            auto imu_f = filter_.Filter(*imu);
-            *imu = imu_f;
+        // Keep v_imu.front() (last_imu_, already filtered in previous scan) untouched,
+        // and filter only new samples into fresh copies so meas.imu_ stays immutable.
+        for (size_t idx = 1; idx < v_imu.size(); ++idx) {
+            auto imu_copy = std::make_shared<lightning::IMU>(filter_.Filter(*v_imu[idx]));
+            v_imu[idx] = imu_copy;
         }
     }
 
@@ -259,12 +261,13 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
     }
 
     /*** calculated the pos and attitude prediction at the frame-end ***/
-    double note = pcl_end_time > imu_end_time ? 1.0 : -1.0;
-    dt = note * (pcl_end_time - imu_end_time);
-    kf_state.Predict(dt, Q_, gyro, acc);
+    double dt_end = pcl_end_time - imu_end_time;
+    if (dt_end > 0.0 && dt_end < 0.25) {
+        kf_state.Predict(dt_end, Q_, gyro, acc);
+    }
 
     imu_state = kf_state.GetX();
-    last_imu_ = meas.imu_.back();
+    last_imu_ = v_imu.back();
     last_lidar_end_time_ = pcl_end_time;
 
     /*** sort point clouds by offset time ***/
@@ -278,7 +281,8 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
     }
 
     auto it_pcl = pcl_out->points.end() - 1;
-    for (auto it_kp = imu_pose_.end() - 1; it_kp != imu_pose_.begin(); it_kp--) {
+    bool finished_all_pts = false;
+    for (auto it_kp = imu_pose_.end() - 1; it_kp != imu_pose_.begin() && !finished_all_pts; it_kp--) {
         auto head = it_kp - 1;
         auto tail = it_kp;
         R_imu = (head->rot);
@@ -287,13 +291,11 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
         acc_imu = (tail->acc);
         angvel_avr = (tail->gyr);
 
-        for (; it_pcl->timestamp / double(1000) > head->offset_time; it_pcl--) {
+        for (; it_pcl->timestamp / double(1000) > head->offset_time || head == imu_pose_.begin(); it_pcl--) {
             dt = it_pcl->timestamp / double(1000) - head->offset_time;
+            if (dt < -0.1) dt = -0.1;
+            if (dt > 0.25) dt = 0.25;
 
-            /* Transform to the 'end' frame, using only the rotation
-             * Note: Compensation direction is INVERSE of Frame's moving direction
-             * So if we want to compensate a point at timestamp-i to the frame-e
-             * p_compensate = R_imu_e ^ T * (R_i * P_i + T_ei) where T_ei is represented in global frame */
             Mat3d R_i(R_imu * math::exp(angvel_avr, dt).matrix());
 
             Vec3d P_i(it_pcl->x, it_pcl->y, it_pcl->z);
@@ -301,14 +303,14 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
             Vec3d p_compensate = imu_state.offset_R_lidar_.inverse() *
                                  (imu_state.rot_.inverse() *
                                       (R_i * (imu_state.offset_R_lidar_ * P_i + imu_state.offset_t_lidar_) + T_ei) -
-                                  imu_state.offset_t_lidar_);  // not accurate!
+                                  imu_state.offset_t_lidar_);
 
-            // save Undistorted points and their rotation
             it_pcl->x = p_compensate(0);
             it_pcl->y = p_compensate(1);
             it_pcl->z = p_compensate(2);
 
             if (it_pcl == pcl_out->points.begin()) {
+                finished_all_pts = true;
                 break;
             }
         }
