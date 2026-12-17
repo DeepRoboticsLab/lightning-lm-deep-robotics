@@ -1,5 +1,8 @@
 #include <pcl/common/transforms.h>
 #include <yaml-cpp/yaml.h>
+#include <algorithm>
+#include <chrono>
+#include <execution>
 #include <fstream>
 
 #include "common/options.h"
@@ -9,6 +12,7 @@
 #include "ui/pangolin_window.h"
 #include "wrapper/ros_utils.h"
 #include "utils/console.h"
+#include "utils/cpu_affinity.h"
 #include "utils/pointcloud_utils.h"
 
 namespace lightning {
@@ -93,6 +97,12 @@ bool LaserMapping::LoadParamsFromYAML(const std::string &yaml_file) {
 
         skip_lidar_num_ = yaml["fasterlio"]["skip_lidar_num"].as<int>();
         enable_skip_lidar_ = skip_lidar_num_ > 0;
+        const int default_max_scan_pts = (AvailableCpuCount() <= 1) ? 2400 : 0;
+        max_scan_points_ = yaml["fasterlio"]["max_scan_points"].as<int>(default_max_scan_pts);
+        if (max_scan_points_ < 0) {
+            LOG(ERROR) << "max_scan_points must be >= 0";
+            return false;
+        }
 
     } catch (...) {
         LOG(ERROR) << "bad conversion";
@@ -254,6 +264,7 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
     flg_EKF_inited_ = (measures_.lidar_begin_time_ - first_lidar_time_) >= fasterlio::INIT_TIME;
 
     /// downsample
+    const auto fe_t0 = std::chrono::steady_clock::now();
     scan_down_body_ = VoxelGrid(scan_undistort_, voxel_scan_.getLeafSize()[0]);
 
     int cur_pts = scan_down_body_->size();
@@ -268,6 +279,20 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
         scan_down_body_ = VoxelGrid(scan_undistort_, 0.1f);
         cur_pts = scan_down_body_->size();
     }
+
+    const size_t raw_down_pts = static_cast<size_t>(cur_pts);
+    raw_down_pts_sum_ += raw_down_pts;
+    if (max_scan_points_ > 0 && cur_pts > max_scan_points_) {
+        const float base_leaf = voxel_scan_.getLeafSize()[0];
+        scan_down_body_ = VoxelGrid(scan_undistort_, std::max(base_leaf * 1.5f, 0.75f));
+        cur_pts = static_cast<int>(scan_down_body_->size());
+        if (cur_pts > max_scan_points_) {
+            scan_down_body_ = StrideCapCloud(scan_down_body_, max_scan_points_);
+            cur_pts = static_cast<int>(scan_down_body_->size());
+        }
+        ++capped_scan_count_;
+    }
+    capped_pts_sum_ += static_cast<size_t>(cur_pts);
 
     scan_down_world_->resize(cur_pts);
     nearest_points_.resize(cur_pts);
@@ -305,6 +330,15 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
 
     // update local map
     Timer::Evaluate([&, this]() { MapIncremental(); }, "    Incremental Mapping");
+    const double fe_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - fe_t0).count();
+    constexpr size_t kMaxScanTimingSamples = 20000;
+    if (scan_times_ms_.size() < kMaxScanTimingSamples) {
+        scan_times_ms_.push_back(fe_ms);
+    } else {
+        scan_times_ms_[scan_time_write_idx_ % kMaxScanTimingSamples] = fe_ms;
+    }
+    ++scan_time_write_idx_;
 
     LOG(INFO) << "[ mapping ]: In num: " << scan_undistort_->points.size() << " down " << cur_pts
               << " Map grid num: " << ivox_->NumValidGrids() << " effect num : " << effect_feat_num_;
@@ -382,21 +416,35 @@ void LaserMapping::ProcessPointCloud2(const sensor_msgs::msg::PointCloud2::Share
     Timer::Evaluate(
         [&, this]() {
             scan_count_++;
-            double timestamp = ToSec(msg->header.stamp);
-            if (timestamp < last_timestamp_lidar_) {
-                LOG(ERROR) << "lidar loop back, dt: " << timestamp - last_timestamp_lidar_;
+            const double head_time = ToSec(msg->header.stamp);
+            if (last_timestamp_lidar_ > 0.0 && head_time < last_timestamp_lidar_ - 1.0) {
+                LOG(ERROR) << "lidar loop back, dt: " << head_time - last_timestamp_lidar_;
                 return;
             }
-
-            LOG(INFO) << "get cloud at " << std::setprecision(14) << timestamp
-                      << ", latest imu: " << last_timestamp_imu_;
 
             CloudPtr cloud(new PointCloudType());
             preprocess_->Process(msg, cloud);
 
+            double scan_beg = head_time;
+            if (preprocess_->HasExactScanTimes()) {
+                const double scan_end = preprocess_->LastScanEndTime();
+                if (scan_end <= last_lidar_end_stamp_) {
+                    LOG(ERROR) << "lidar loop back, dt: " << scan_end - last_lidar_end_stamp_;
+                    return;
+                }
+                scan_beg = preprocess_->LastScanBegTime();
+                last_lidar_end_stamp_ = scan_end;
+            } else if (head_time < last_timestamp_lidar_) {
+                LOG(ERROR) << "lidar loop back, dt: " << head_time - last_timestamp_lidar_;
+                return;
+            }
+
+            LOG(INFO) << "get cloud at " << std::setprecision(14) << scan_beg
+                      << ", latest imu: " << last_timestamp_imu_;
+
             lidar_buffer_.push_back(cloud);
-            time_buffer_.push_back(timestamp);
-            last_timestamp_lidar_ = timestamp;
+            time_buffer_.push_back(scan_beg);
+            last_timestamp_lidar_ = std::max(last_timestamp_lidar_, head_time);
         },
         "Preprocess (Standard)");
 }
@@ -466,13 +514,23 @@ bool LaserMapping::SyncPackages() {
         if (measures_.scan_->points.size() <= 1) {
             LOG(WARNING) << "Too few input point cloud!";
             lidar_end_time_ = measures_.lidar_begin_time_ + lidar_mean_scantime_;
-        } else if (measures_.scan_->points.back().timestamp / double(1000) < 0.5 * lidar_mean_scantime_) {
-            lidar_end_time_ = measures_.lidar_begin_time_ + lidar_mean_scantime_;
         } else {
-            scan_num_++;
-            lidar_end_time_ = measures_.lidar_begin_time_ + measures_.scan_->points.back().timestamp / double(1000);
-            lidar_mean_scantime_ +=
-                (measures_.scan_->points.back().timestamp / double(1000) - lidar_mean_scantime_) / scan_num_;
+            // Dual merged LiDAR clouds are not guaranteed to be sorted by timestamp;
+            // scan for the true maximum relative point timestamp instead of reading back().
+            double max_pt_time_s = measures_.scan_->points.front().timestamp / 1000.0;
+            for (const auto &pt : measures_.scan_->points) {
+                const double pt_s = pt.timestamp / 1000.0;
+                if (std::isfinite(pt_s) && pt_s > max_pt_time_s) {
+                    max_pt_time_s = pt_s;
+                }
+            }
+            if (!std::isfinite(max_pt_time_s) || max_pt_time_s < 0.01 || max_pt_time_s > 0.5) {
+                lidar_end_time_ = measures_.lidar_begin_time_ + lidar_mean_scantime_;
+            } else {
+                scan_num_++;
+                lidar_end_time_ = measures_.lidar_begin_time_ + max_pt_time_s;
+                lidar_mean_scantime_ += (max_pt_time_s - lidar_mean_scantime_) / scan_num_;
+            }
         }
 
         lo::lidar_time_interval = lidar_mean_scantime_;
@@ -590,7 +648,7 @@ void LaserMapping::ObsModel(NavState &s, ESKF::CustomObservationModel &obs) {
             Mat3f R_wl = (s.rot_ * s.offset_R_lidar_).matrix().cast<float>();
             Vec3f t_wl = (s.rot_ * s.offset_t_lidar_ + s.pos_).cast<float>();
 
-            std::for_each(std::execution::par_unseq, index.begin(), index.end(), [&](const size_t &i) {
+            auto match_fn = [&](const size_t &i) {
                 PointType &point_body = scan_down_body_->points[i];
                 PointType &point_world = scan_down_world_->points[i];
 
@@ -624,7 +682,13 @@ void LaserMapping::ObsModel(NavState &s, ESKF::CustomObservationModel &obs) {
                         point_selected_surf_[i] = false;
                     }
                 }
-            });
+            };
+
+            if (AvailableCpuCount() <= 1) {
+                std::for_each(index.begin(), index.end(), match_fn);
+            } else {
+                std::for_each(std::execution::par_unseq, index.begin(), index.end(), match_fn);
+            }
         },
         "    ObsModel (Lidar Match)");
 
@@ -661,7 +725,7 @@ void LaserMapping::ObsModel(NavState &s, ESKF::CustomObservationModel &obs) {
             const Vec3f off_t = s.offset_t_lidar_.cast<float>();
             const Mat3f Rt = s.rot_.matrix().transpose().cast<float>();
 
-            std::for_each(std::execution::par_unseq, index.begin(), index.end(), [&](const size_t &i) {
+            auto jac_fn = [&](const size_t &i) {
                 Vec3f point_this_be = corr_pts_[i].head<3>();
                 Mat3f point_be_crossmat = math::SKEW_SYM_MATRIX(point_this_be);
                 Vec3f point_this = off_R * point_this_be + off_t;
@@ -703,7 +767,12 @@ void LaserMapping::ObsModel(NavState &s, ESKF::CustomObservationModel &obs) {
                 obs.h_x_.block<1, 12>(i, 0) = obs.h_x_.block<1, 12>(i, 0).eval() * drho;
 
                 // obs.residual_(i) = res;
-            });
+            };
+            if (AvailableCpuCount() <= 1) {
+                std::for_each(index.begin(), index.end(), jac_fn);
+            } else {
+                std::for_each(std::execution::par_unseq, index.begin(), index.end(), jac_fn);
+            }
         },
         "    ObsModel (IEKF Build Jacobian)");
 
@@ -786,6 +855,44 @@ CloudPtr LaserMapping::GetRecentCloud() {
     }
 
     return lidar_buffer_.front();
+}
+
+CloudPtr LaserMapping::StrideCapCloud(const CloudPtr &cloud, int max_points) {
+    if (!cloud || max_points <= 0 || static_cast<int>(cloud->size()) <= max_points) {
+        return cloud;
+    }
+    CloudPtr out(new PointCloudType);
+    const size_t n = cloud->size();
+    const size_t cap = static_cast<size_t>(max_points);
+    out->points.reserve(cap);
+    for (size_t i = 0; i < cap; ++i) {
+        const size_t idx = (i * n) / cap;
+        out->points.push_back(cloud->points[idx]);
+    }
+    out->width = static_cast<uint32_t>(out->points.size());
+    out->height = 1;
+    out->is_dense = cloud->is_dense;
+    return out;
+}
+
+LaserMapping::~LaserMapping() {
+    if (!scan_times_ms_.empty()) {
+        std::vector<double> sorted = scan_times_ms_;
+        std::sort(sorted.begin(), sorted.end());
+        const size_t n = sorted.size();
+        const double p50 = sorted[n / 2];
+        const double p95 = sorted[std::min(n - 1, (n * 95) / 100)];
+        const double max_ms = sorted.back();
+        const double avg_raw = static_cast<double>(raw_down_pts_sum_) / static_cast<double>(n);
+        const double avg_cap = static_cast<double>(capped_pts_sum_) / static_cast<double>(n);
+        LOG(INFO) << "Front-end timing (n=" << n << "): p50=" << p50 << " ms, p95=" << p95
+                  << " ms, max=" << max_ms << " ms, avg_raw_pts=" << avg_raw
+                  << ", avg_capped_pts=" << avg_cap << ", capped_scans=" << capped_scan_count_;
+    }
+    scan_down_body_ = nullptr;
+    scan_undistort_ = nullptr;
+    scan_down_world_ = nullptr;
+    LOG(INFO) << "laser mapping deconstruct";
 }
 
 }  // namespace lightning

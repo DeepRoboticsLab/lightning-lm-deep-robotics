@@ -13,7 +13,21 @@
 
 #include <glog/logging.h>
 
+#include <array>
+#include <cstdint>
+#include <mutex>
+
 namespace lightning::miao {
+
+namespace internal {
+/// Striped locks for off-diagonal Hessian blocks. Several edges may share a vertex
+/// pair (e.g. LiDAR-odometry and DR factors in localization), and BuildSystem
+/// accumulates them in parallel, so the shared block must be updated under a lock.
+inline std::mutex &OffDiagonalHessianMutex(const double *block) {
+    static std::array<std::mutex, 64> mutexes;
+    return mutexes[(reinterpret_cast<std::uintptr_t>(block) >> 6) % mutexes.size()];
+}
+}  // namespace internal
 
 template <int D, typename E, typename... VertexTypes>
 template <int N>
@@ -127,14 +141,24 @@ void BaseFixedSizedEdge<D, E, VertexTypes...>::CopyEdgeHessianM() {
         if (h.hessian_in_solver_ == nullptr) {
             return;
         }
-        memcpy(h.hessian_in_solver_, h.hessian_.data(), sizeof(double) * h.hessian_.rows() * h.hessian_.cols());
+        const Eigen::Index n = h.hessian_.size();
+        const double *src = h.hessian_.data();
+        std::lock_guard<std::mutex> lock(internal::OffDiagonalHessianMutex(h.hessian_in_solver_));
+        for (Eigen::Index idx = 0; idx < n; ++idx) {
+            h.hessian_in_solver_[idx] += src[idx];
+        }
         h.hessian_.setZero();
     } else {
         auto &h = std::get<K>(hessian_tuple_);
         if (h.hessian_in_solver_ == nullptr) {
             return;
         }
-        memcpy(h.hessian_in_solver_, h.hessian_.data(), sizeof(double) * h.hessian_.rows() * h.hessian_.cols());
+        const Eigen::Index n = h.hessian_.size();
+        const double *src = h.hessian_.data();
+        std::lock_guard<std::mutex> lock(internal::OffDiagonalHessianMutex(h.hessian_in_solver_));
+        for (Eigen::Index idx = 0; idx < n; ++idx) {
+            h.hessian_in_solver_[idx] += src[idx];
+        }
         h.hessian_.setZero();
     }
 }

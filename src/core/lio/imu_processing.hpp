@@ -62,7 +62,10 @@ class ImuProcess {
     lightning::IMUPtr last_imu_ = nullptr;
     std::deque<lightning::IMUPtr> imu_queue_;
 
-    std::vector<Pose6D> imu_pose_;
+    // Rolling absolute-time IMU trajectory history (Pose6D::offset_time stores
+    // absolute epoch seconds) so merged multi-LiDAR scans whose points span across
+    // previous scan boundaries are accurately deskewed.
+    std::deque<Pose6D> imu_pose_history_;
     Mat3d R_lidar_imu_ = Mat3d ::Identity();
     Vec3d t_lidar_mu_ = Vec3d ::Zero();
     Vec3d mean_acc_ = Vec3d::Zero();
@@ -102,9 +105,11 @@ inline void ImuProcess::Reset() {
     imu_need_init_ = true;
     init_iter_num_ = 1;
     imu_queue_.clear();
-    imu_pose_.clear();
+    imu_pose_history_.clear();
+    last_lidar_end_time_ = 0.0;
     last_imu_.reset(new lightning::IMU());
     cur_pcl_un_.reset(new PointCloudType());
+    filter_.Reset();
 }
 
 inline void ImuProcess::SetExtrinsic(const Vec3d &transl, const Mat3d &rot) {
@@ -174,18 +179,42 @@ inline void ImuProcess::IMUInit(const MeasureGroup &meas, ESKF &kf_state, int &N
 }
 
 inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, CloudPtr &pcl_out) {
-    /*** add the imu_ of the last frame-tail to the of current frame-head ***/
-    auto v_imu = meas.imu_;
-    v_imu.push_front(last_imu_);
+    /*** add the imu_ of the last frame-tail to the front of current frame-head ***/
+    std::deque<lightning::IMUPtr> v_imu;
+    v_imu.push_back(last_imu_);
+    for (const auto &imu : meas.imu_) {
+        if (use_imu_filter_) {
+            auto filtered = std::make_shared<lightning::IMU>(filter_.Filter(*imu));
+            v_imu.push_back(filtered);
+        } else {
+            v_imu.push_back(imu);
+        }
+    }
     const double &imu_end_time = v_imu.back()->timestamp;
 
     const double &pcl_beg_time = meas.lidar_begin_time_;
     const double &pcl_end_time = meas.lidar_end_time_;
 
-    /*** Initialize IMU pose ***/
+    /*** Align rolling IMU pose history to current posterior state at last_lidar_end_time_ ***/
     auto imu_state = kf_state.GetX();
-    imu_pose_.clear();
-    imu_pose_.emplace_back(0.0, acc_s_last_, angvel_last_, imu_state.vel_, imu_state.pos_, imu_state.rot_.matrix());
+    const double init_abs_t = (last_lidar_end_time_ > 0.0) ? last_lidar_end_time_ : pcl_beg_time;
+    if (!imu_pose_history_.empty() && last_lidar_end_time_ > 0.0) {
+        const Mat3d R_prev = imu_pose_history_.back().rot;
+        const Vec3d p_prev = imu_pose_history_.back().pos;
+        const Mat3d R_corr = imu_state.rot_.matrix() * R_prev.transpose();
+        const Vec3d p_corr = imu_state.pos_ - R_corr * p_prev;
+        for (auto &hp : imu_pose_history_) {
+            hp.rot = R_corr * hp.rot;
+            hp.pos = R_corr * hp.pos + p_corr;
+            hp.vel = R_corr * hp.vel;
+            hp.acc = R_corr * hp.acc;
+        }
+        while (!imu_pose_history_.empty() && imu_pose_history_.back().offset_time >= init_abs_t - 1e-6) {
+            imu_pose_history_.pop_back();
+        }
+    }
+    imu_pose_history_.emplace_back(init_abs_t, acc_s_last_, angvel_last_, imu_state.vel_, imu_state.pos_,
+                                   imu_state.rot_.matrix());
 
     /*** forward propagation at each imu_ point ***/
     Vec3d angvel_avr, acc_avr, acc_imu, vel_imu, pos_imu;
@@ -194,13 +223,7 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
     double dt = 0;
     Vec3d acc = Vec3d::Zero();
     Vec3d gyro = Vec3d::Zero();
-
-    if (use_imu_filter_) {
-        for (auto &imu : v_imu) {
-            auto imu_f = filter_.Filter(*imu);
-            *imu = imu_f;
-        }
-    }
+    bool has_imu_step = false;
 
     for (auto it_imu = v_imu.begin(); it_imu < (v_imu.end() - 1); it_imu++) {
         auto &&head = *(it_imu);
@@ -223,6 +246,7 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
 
         acc = acc_avr;
         gyro = angvel_avr;
+        has_imu_step = true;
 
         if (dt > 0.1) {
             LOG(ERROR) << "get abnormal dt: " << dt;
@@ -236,11 +260,6 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
         Q_.block<3, 3>(9, 9).diagonal() = cov_bias_acc_;
         kf_state.Predict(dt, Q_, gyro, acc);
 
-        // LOG(INFO) << "gyro: " << gyro.transpose() << ", dt: " << dt;
-
-        // LOG(INFO) << "acc: " << acc.transpose() << " grav: " << kf_state.GetX().grav_.vec_.norm()
-        //           << ", vel: " << kf_state.GetX().vel_.transpose() << ", dt: " << dt;
-
         /* save the poses at each IMU measurements */
         imu_state = kf_state.GetX();
         angvel_last_ = angvel_avr - imu_state.bg_;
@@ -253,18 +272,26 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
             acc_s_last_.setZero();
         }
 
-        double &&offs_t = tail->timestamp - pcl_beg_time;
-        imu_pose_.emplace_back(
-            Pose6D(offs_t, acc_s_last_, angvel_last_, imu_state.vel_, imu_state.pos_, imu_state.rot_.matrix()));
+        imu_pose_history_.emplace_back(
+            Pose6D(tail->timestamp, acc_s_last_, angvel_last_, imu_state.vel_, imu_state.pos_, imu_state.rot_.matrix()));
     }
 
-    /*** calculated the pos and attitude prediction at the frame-end ***/
-    double note = pcl_end_time > imu_end_time ? 1.0 : -1.0;
-    dt = note * (pcl_end_time - imu_end_time);
-    kf_state.Predict(dt, Q_, gyro, acc);
+    /*** calculate the pos and attitude prediction at the frame-end ***/
+    const double dt_end = pcl_end_time - imu_end_time;
+    if (has_imu_step && dt_end > 0.0 && dt_end < 0.2) {
+        kf_state.Predict(dt_end, Q_, gyro, acc);
+    }
 
     imu_state = kf_state.GetX();
-    last_imu_ = meas.imu_.back();
+    if (!imu_pose_history_.empty() && pcl_end_time > imu_pose_history_.back().offset_time + 1e-6) {
+        imu_pose_history_.emplace_back(
+            Pose6D(pcl_end_time, acc_s_last_, angvel_last_, imu_state.vel_, imu_state.pos_, imu_state.rot_.matrix()));
+    }
+    while (imu_pose_history_.size() > 2 && imu_pose_history_.front().offset_time < pcl_end_time - 0.5) {
+        imu_pose_history_.pop_front();
+    }
+
+    last_imu_ = v_imu.back();
     last_lidar_end_time_ = pcl_end_time;
 
     /*** sort point clouds by offset time ***/
@@ -272,13 +299,13 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
     std::sort(pcl_out->points.begin(), pcl_out->points.end(),
               [](const PointType &p1, const PointType &p2) { return p1.timestamp < p2.timestamp; });
 
-    /*** undistort each lidar point (backward propagation) ***/
-    if (pcl_out->empty()) {
+    /*** undistort each lidar point (backward propagation over rolling history) ***/
+    if (pcl_out->empty() || imu_pose_history_.size() < 2) {
         return;
     }
 
     auto it_pcl = pcl_out->points.end() - 1;
-    for (auto it_kp = imu_pose_.end() - 1; it_kp != imu_pose_.begin(); it_kp--) {
+    for (auto it_kp = imu_pose_history_.end() - 1; it_kp != imu_pose_history_.begin(); it_kp--) {
         auto head = it_kp - 1;
         auto tail = it_kp;
         R_imu = (head->rot);
@@ -287,29 +314,27 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
         acc_imu = (tail->acc);
         angvel_avr = (tail->gyr);
 
-        for (; it_pcl->timestamp / double(1000) > head->offset_time; it_pcl--) {
-            dt = it_pcl->timestamp / double(1000) - head->offset_time;
+        for (; pcl_beg_time + it_pcl->timestamp / double(1000) >= head->offset_time - 1e-6; it_pcl--) {
+            dt = std::max(0.0, (pcl_beg_time + it_pcl->timestamp / double(1000)) - head->offset_time);
 
-            /* Transform to the 'end' frame, using only the rotation
-             * Note: Compensation direction is INVERSE of Frame's moving direction
-             * So if we want to compensate a point at timestamp-i to the frame-e
-             * p_compensate = R_imu_e ^ T * (R_i * P_i + T_ei) where T_ei is represented in global frame */
-            Mat3d R_i(R_imu * math::exp(angvel_avr, dt).matrix());
+            /* Transform to the 'end' frame:
+             * p_compensate = R_imu_e^T * (R_i * (R_il * P_i + t_il) + T_ei) - t_il
+             * Use Sophus SO3::exp(omega * dt) (full angle, NOT half-angle math::exp). */
+            Mat3d R_i(R_imu * SO3::exp(angvel_avr * dt).matrix());
 
             Vec3d P_i(it_pcl->x, it_pcl->y, it_pcl->z);
             Vec3d T_ei(pos_imu + vel_imu * dt + 0.5 * acc_imu * dt * dt - imu_state.pos_);
             Vec3d p_compensate = imu_state.offset_R_lidar_.inverse() *
                                  (imu_state.rot_.inverse() *
                                       (R_i * (imu_state.offset_R_lidar_ * P_i + imu_state.offset_t_lidar_) + T_ei) -
-                                  imu_state.offset_t_lidar_);  // not accurate!
+                                  imu_state.offset_t_lidar_);
 
-            // save Undistorted points and their rotation
             it_pcl->x = p_compensate(0);
             it_pcl->y = p_compensate(1);
             it_pcl->z = p_compensate(2);
 
             if (it_pcl == pcl_out->points.begin()) {
-                break;
+                return;
             }
         }
     }
