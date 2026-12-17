@@ -8,7 +8,11 @@
 #include <cmath>
 #include "common/keyframe.h"
 #include "common/loop_candidate.h"
+#include "utils/cpu_affinity.h"
 #include "utils/pointcloud_utils.h"
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #include <pcl/common/transforms.h>
 #include <pcl/kdtree/kdtree_flann.h>
@@ -66,7 +70,18 @@ void LoopClosing::Init(const std::string yaml_path) {
 
     if (options_.online_mode_) {
         LOG(INFO) << "loop closing module is running in online mode";
-        kf_thread_.SetProcFunc([this](Keyframe::Ptr kf) { HandleKF(kf); });
+        kf_thread_.SetProcFunc([this](Keyframe::Ptr kf) {
+            static std::once_flag prio_flag;
+            std::call_once(prio_flag, []() {
+                LowerCurrentThreadPriority();
+#ifdef _OPENMP
+                if (AvailableCpuCount() <= 1) {
+                    omp_set_num_threads(1);
+                }
+#endif
+            });
+            HandleKF(kf);
+        });
         kf_thread_.SetName("handle loop closure");
         kf_thread_.SetMaxSize(std::numeric_limits<size_t>::max());
         kf_thread_.Start();
@@ -96,24 +111,37 @@ void LoopClosing::HandleKF(Keyframe::Ptr kf) {
     }
     all_keyframes_.emplace_back(kf);
 
-    // 检测回环候选
-    DetectLoopCandidates();
+    const bool backpressure = ShouldYieldForBackpressure();
+    if (backpressure) {
+        deferred_loop_check_ = true;
+        candidates_.clear();
+        PoseOptimization(true);
+    } else {
+        const Keyframe::Ptr prev_attempt_kf = last_attempt_kf_;
+        // 检测回环候选
+        DetectLoopCandidates();
 
-    if (options_.verbose_) {
-        LOG(INFO) << "lc: get kf " << cur_kf_->GetID() << " candi: " << candidates_.size();
+        if (options_.verbose_) {
+            LOG(INFO) << "lc: get kf " << cur_kf_->GetID() << " candi: " << candidates_.size();
+        }
+
+        // 计算回环位姿
+        ComputeLoopCandidates();
+        if (deferred_loop_check_) {
+            last_attempt_kf_ = prev_attempt_kf;
+        }
+
+        // 位姿图优化
+        PoseOptimization(false);
     }
-
-    // 计算回环位姿
-    ComputeLoopCandidates();
-
-    // 位姿图优化
-    PoseOptimization();
 
     last_kf_ = kf;
 }
 
 void LoopClosing::DetectLoopCandidates() {
     candidates_.clear();
+    const bool force_retry = deferred_loop_check_;
+    deferred_loop_check_ = false;
 
     auto& kfs_mapping = all_keyframes_;
 
@@ -121,17 +149,19 @@ void LoopClosing::DetectLoopCandidates() {
         LOG(INFO) << "skip because last loop kf: " << last_loop_kf_->GetID();
         return;
     }
-    if (last_attempt_kf_ &&
+    if (!force_retry && last_attempt_kf_ &&
         cur_kf_->GetID() - last_attempt_kf_->GetID() < static_cast<uint64_t>(options_.loop_retry_kf_gap_)) {
         return;
     }
 
     // Collect all spatially close historical keyframes, then greedily select the
-    // nearest representative per temporal cluster (separated by min_id_interval_)
-    // rather than picking the first keyframe that enters max_range_.
+    // nearest 3D representative per temporal cluster (separated by min_id_interval_)
+    // so multi-story revisits prefer the matching Z-level rather than a wrong-floor XY neighbor.
     struct NearbyKF {
         Keyframe::Ptr kf;
         double dist2d = 0.0;
+        double dist3d = 0.0;
+        double z = 0.0;
     };
     std::vector<NearbyKF> nearby;
     const double range_th = options_.max_range_;
@@ -153,17 +183,19 @@ void LoopClosing::DetectLoopCandidates() {
         if (arc_len > 15.0 && dt.norm() > 0.6 * arc_len) {
             continue;
         }
-        nearby.push_back({kf, t2d});
+        nearby.push_back({kf, t2d, dt.norm(), kf->GetOptPose().translation().z()});
     }
 
-    std::sort(nearby.begin(), nearby.end(), [](const NearbyKF& a, const NearbyKF& b) { return a.dist2d < b.dist2d; });
+    std::sort(nearby.begin(), nearby.end(), [](const NearbyKF& a, const NearbyKF& b) { return a.dist3d < b.dist3d; });
 
-    constexpr size_t kMaxCandidatesPerAttempt = 3;
+    const size_t max_candidates = (options_.online_mode_ && AvailableCpuCount() <= 1) ? 1 : (options_.online_mode_ ? 2 : 3);
     std::vector<uint64_t> selected_ids;
+    std::vector<double> selected_zs;
     for (const auto& item : nearby) {
         bool too_close_id = false;
-        for (uint64_t sid : selected_ids) {
-            if (abs(int(item.kf->GetID()) - int(sid)) <= options_.min_id_interval_) {
+        for (size_t i = 0; i < selected_ids.size(); ++i) {
+            if (abs(int(item.kf->GetID()) - int(selected_ids[i])) <= options_.min_id_interval_ &&
+                std::abs(item.z - selected_zs[i]) <= 1.0) {
                 too_close_id = true;
                 break;
             }
@@ -175,7 +207,8 @@ void LoopClosing::DetectLoopCandidates() {
         c.Tij_ = item.kf->GetOptPose().inverse() * cur_kf_->GetOptPose();
         candidates_.emplace_back(c);
         selected_ids.push_back(item.kf->GetID());
-        if (candidates_.size() >= kMaxCandidatesPerAttempt) {
+        selected_zs.push_back(item.z);
+        if (candidates_.size() >= max_candidates) {
             break;
         }
     }
@@ -194,14 +227,25 @@ void LoopClosing::ComputeLoopCandidates() {
         return;
     }
 
-    std::for_each(candidates_.begin(), candidates_.end(), [this](LoopCandidate& c) { ComputeForCandidate(c); });
-
     std::vector<LoopCandidate> succ_candidates;
-    for (const auto& lc : candidates_) {
+    for (auto& lc : candidates_) {
+        if (ShouldYieldForBackpressure()) {
+            deferred_loop_check_ = true;
+            break;
+        }
+        ComputeForCandidate(lc);
+        if (!lc.valid_ && ShouldYieldForBackpressure()) {
+            deferred_loop_check_ = true;
+            break;
+        }
         LOG(INFO) << "candi " << lc.idx1_ << ", " << lc.idx2_ << " s: " << lc.ndt_score_
                   << " overlap: " << lc.overlap_ratio_ << " rmse: " << lc.inlier_rmse_ << " valid: " << lc.valid_;
         if (lc.valid_ && lc.ndt_score_ > options_.ndt_score_th_) {
             succ_candidates.emplace_back(lc);
+            // In online mode (especially single-core), stop after 1 accepted loop to bound CPU lag.
+            if (options_.online_mode_) {
+                break;
+            }
         }
     }
 
@@ -272,6 +316,10 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
 
     bool ndt_converged = false;
     for (double r : res) {
+        if (ShouldYieldForBackpressure()) {
+            deferred_loop_check_ = true;
+            return;
+        }
         pcl::NormalDistributionsTransform<PointType, PointType> ndt;
         ndt.setTransformationEpsilon(0.02);
         ndt.setStepSize(0.5);
@@ -299,6 +347,10 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
     if (!ndt_converged || !std::isfinite(c.ndt_score_) || c.ndt_score_ <= options_.ndt_score_th_) {
         return;
     }
+    if (ShouldYieldForBackpressure()) {
+        deferred_loop_check_ = true;
+        return;
+    }
 
     /// Stage 2: Fine GICP (plane-to-plane) refinement to lock Z ground plane and walls cleanly
     CloudPtr fine_tgt = VoxelGrid(submap_kf1, 0.25f);
@@ -318,6 +370,10 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
     CloudPtr icp_out(new PointCloudType);
     gicp.align(*icp_out, T12_est);
     if (!gicp.hasConverged() || !gicp.getFinalTransformation().allFinite()) {
+        return;
+    }
+    if (ShouldYieldForBackpressure()) {
+        deferred_loop_check_ = true;
         return;
     }
 
@@ -384,7 +440,7 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
     c.valid_ = true;
 }
 
-void LoopClosing::PoseOptimization() {
+void LoopClosing::PoseOptimization(bool skip_periodic_opt) {
     auto v = std::make_shared<miao::VertexSE3>();
     v->SetId(cur_kf_->GetID());
     v->SetEstimate(cur_kf_->GetOptPose());
@@ -455,6 +511,15 @@ void LoopClosing::PoseOptimization() {
     // and at least one loop already exists in the graph.
     if (added_loops == 0 && (!options_.optimize_on_every_keyframe_ || edge_loops_.empty())) {
         return;
+    }
+    if (added_loops == 0) {
+        if (skip_periodic_opt || ShouldYieldForBackpressure()) {
+            deferred_loop_check_ = true;
+            return;
+        }
+        if (options_.online_mode_ && (++periodic_opt_counter_ % 5) != 0) {
+            return;
+        }
     }
 
     optimizer_->InitializeOptimization();

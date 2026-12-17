@@ -1,4 +1,5 @@
 #include "pointcloud_preprocess.h"
+#include "utils/cpu_affinity.h"
 #include <cmath>
 #include <execution>
 #include <limits>
@@ -48,7 +49,7 @@ void PointCloudPreprocess::Process(const livox_ros_driver2::msg::CustomMsg::Shar
         index[i] = i + 1;  // 从1开始
     }
 
-    std::for_each(std::execution::par_unseq, index.begin(), index.end(), [&](const uint &i) {
+    auto process_pt = [&](const uint &i) {
         if ((msg->points[i].line < num_scans_) &&
             ((msg->points[i].tag & 0x30) == 0x10 || (msg->points[i].tag & 0x30) == 0x00)) {
             if (i % point_filter_num_ == 0) {
@@ -70,7 +71,13 @@ void PointCloudPreprocess::Process(const livox_ros_driver2::msg::CustomMsg::Shar
                 }
             }
         }
-    });
+    };
+
+    if (AvailableCpuCount() <= 1) {
+        std::for_each(index.begin(), index.end(), process_pt);
+    } else {
+        std::for_each(std::execution::par_unseq, index.begin(), index.end(), process_pt);
+    }
 
     for (uint i = 1; i < plsize; i++) {
         if (is_valid_pt[i]) {

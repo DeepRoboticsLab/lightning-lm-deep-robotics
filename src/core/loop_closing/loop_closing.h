@@ -73,6 +73,10 @@ class LoopClosing {
     using LoopClosedCallback = std::function<void()>;
     void SetLoopClosedCB(LoopClosedCallback cb) { loop_cb_ = cb; }
 
+    using BackpressureFn = std::function<bool()>;
+    void SetBackpressureFn(BackpressureFn fn) { backpressure_fn_ = std::move(fn); }
+    bool ShouldYieldForBackpressure() const { return backpressure_fn_ && backpressure_fn_(); }
+
    protected:
     void HandleKF(Keyframe::Ptr kf);
 
@@ -85,7 +89,7 @@ class LoopClosing {
     void ComputeForCandidate(LoopCandidate& c);
 
     /// 优化位姿
-    void PoseOptimization();
+    void PoseOptimization(bool skip_periodic_opt = false);
 
     Options options_;
 
@@ -110,6 +114,9 @@ class LoopClosing {
     std::set<std::pair<uint64_t, uint64_t>> added_loop_pairs_;
 
     LoopClosedCallback loop_cb_;
+    BackpressureFn backpressure_fn_;
+    bool deferred_loop_check_ = false;
+    int periodic_opt_counter_ = 0;
 };
 
 }  // namespace lightning

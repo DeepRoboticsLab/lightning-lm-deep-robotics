@@ -47,12 +47,9 @@ class LaserMapping {
     using IVoxType = IVox<3, IVoxNodeType::DEFAULT, PointType>;
 
     LaserMapping(Options options = Options());
-    ~LaserMapping() {
-        scan_down_body_ = nullptr;
-        scan_undistort_ = nullptr;
-        scan_down_world_ = nullptr;
-        LOG(INFO) << "laser mapping deconstruct";
-    }
+    ~LaserMapping();
+
+    static CloudPtr StrideCapCloud(const CloudPtr &cloud, int max_points);
 
     /// init without ros
     bool Init(const std::string &config_yaml);
@@ -182,6 +179,13 @@ class LaserMapping {
     bool enable_skip_lidar_ = true;  // 雷达是否需要跳帧
     int skip_lidar_num_ = 5;         // 每隔多少帧跳一个雷达
     int skip_lidar_cnt_ = 0;
+    int max_scan_points_ = 0;        // 稠密场景降采样点数上限 (0=不限制; 单核默认2400)
+
+    std::vector<double> scan_times_ms_;
+    size_t scan_time_write_idx_ = 0;
+    size_t raw_down_pts_sum_ = 0;
+    size_t capped_pts_sum_ = 0;
+    size_t capped_scan_count_ = 0;
 
     /// statistics and flags ///
     int scan_count_ = 0;

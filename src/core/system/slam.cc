@@ -134,6 +134,24 @@ bool SlamSystem::Init(const std::string& yaml_path) {
         sensor_queue_.SetMaxSize(4096);
         sensor_queue_.SetMaxBytes(128 * 1024 * 1024);
         sensor_queue_.SetProcFunc([](const std::function<void()>& process) { process(); });
+
+        if (lc_) {
+            auto high_watermark = std::make_shared<std::atomic<bool>>(false);
+            lc_->SetBackpressureFn([this, high_watermark]() {
+                const size_t q_sz = sensor_queue_.QueueSize();
+                const size_t q_bytes = sensor_queue_.QueueBytes();
+                if (high_watermark->load(std::memory_order_relaxed)) {
+                    if (q_sz <= 16 && q_bytes <= 4 * 1024 * 1024) {
+                        high_watermark->store(false, std::memory_order_relaxed);
+                    }
+                } else {
+                    if (q_sz > 40 || q_bytes > 12 * 1024 * 1024) {
+                        high_watermark->store(true, std::memory_order_relaxed);
+                    }
+                }
+                return high_watermark->load(std::memory_order_relaxed);
+            });
+        }
         sensor_queue_.Start();
         LOG(INFO) << "online slam node has been created.";
     }
