@@ -104,6 +104,10 @@ CloudPtr VoxelGrid(CloudPtr cloud, float voxel_size) {
     voxel.setInputCloud(cloud);
 
     voxel.filter(*output);
+    // PCL CentroidPoint has no accumulator for this custom field. The
+    // per-return times have already served their purpose during deskew.
+    // Match the sparse fallback and avoid serializing unspecified bytes.
+    for (auto& centroid : *output) centroid.timestamp = 0.0;
     return output;
 }
 

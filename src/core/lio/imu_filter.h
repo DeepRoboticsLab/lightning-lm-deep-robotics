@@ -51,6 +51,26 @@ class IMUFilter {
 
     void SetSpikeThreshold(double threshold) { config_.spike_threshold = threshold; }
 
+    // Smooth at the native sample time, with no look-ahead outside the
+    // synchronized scan. Linear ramps are reproduced even at uneven cadence.
+    IMU Centered(const IMU &prev, const IMU &sample, const IMU &next) const {
+        const double a = sample.timestamp - prev.timestamp;
+        const double b = next.timestamp - sample.timestamp;
+        if (!(a > 0 && b > 0 && a < 0.1 && b < 0.1)) return sample;
+        const Vec3d predicted = (b * prev.angular_velocity + a * next.angular_velocity) / (a + b);
+        IMU out = sample;
+        for (int axis = 0; axis < 3; ++axis) {
+            const double innovation = sample.angular_velocity[axis] - predicted[axis];
+            const double span = std::abs(next.angular_velocity[axis] - prev.angular_velocity[axis]);
+            // Preserve rapid coherent motion; replace only isolated excursions
+            // above both the existing spike floor and the neighbouring change.
+            const double threshold = config_.spike_threshold * std::max(0.5, span);
+            out.angular_velocity[axis] = std::abs(innovation) > threshold
+                ? predicted[axis] : predicted[axis] + 0.5 * innovation;
+        }
+        return out;
+    }
+
     // 主滤波函数
     IMU Filter(const IMU &raw_data) {
         IMU filtered = raw_data;

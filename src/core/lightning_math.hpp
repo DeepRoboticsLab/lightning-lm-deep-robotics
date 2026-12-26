@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <Eigen/Eigenvalues>
 #include <Eigen/QR>
 #include <glog/logging.h>
 #include <boost/array.hpp>
@@ -283,57 +284,36 @@ inline bool esti_plane(Eigen::Matrix<T, 4, 1>& pca_result, const PointVector& po
         return false;
     }
 
-    Eigen::Matrix<T, 3, 1> normvec;
+    // Orthogonal least squares in the neighbourhood frame. Fixing the
+    // plane intercept at one biases normals toward the map origin.
+    Vec3d mean = Vec3d::Zero();
+    for (const auto& p : point) mean += ToVec3d(p);
+    mean /= static_cast<double>(point.size());
+    if (!mean.allFinite()) return false;
 
-    if (point.size() == fasterlio::NUM_MATCH_POINTS) {
-        Eigen::Matrix<T, fasterlio::NUM_MATCH_POINTS, 3> A;
-        Eigen::Matrix<T, fasterlio::NUM_MATCH_POINTS, 1> b;
-
-        A.setZero();
-        b.setOnes();
-        b *= -1.0f;
-
-        for (int j = 0; j < fasterlio::NUM_MATCH_POINTS; j++) {
-            A(j, 0) = point[j].x;
-            A(j, 1) = point[j].y;
-            A(j, 2) = point[j].z;
-        }
-
-        normvec = A.colPivHouseholderQr().solve(b);
-    } else {
-        Eigen::MatrixXd A(point.size(), 3);
-        Eigen::VectorXd b(point.size(), 1);
-
-        A.setZero();
-        b.setOnes();
-        b *= -1.0f;
-
-        for (int j = 0; j < point.size(); j++) {
-            A(j, 0) = point[j].x;
-            A(j, 1) = point[j].y;
-            A(j, 2) = point[j].z;
-        }
-
-        Eigen::MatrixXd n = A.colPivHouseholderQr().solve(b);
-        normvec(0, 0) = n(0, 0);
-        normvec(1, 0) = n(1, 0);
-        normvec(2, 0) = n(2, 0);
-    }
-
-    T n = normvec.norm();
-    pca_result(0) = normvec(0) / n;
-    pca_result(1) = normvec(1) / n;
-    pca_result(2) = normvec(2) / n;
-    pca_result(3) = 1.0 / n;
-
+    Mat3d scatter = Mat3d::Zero();
     for (const auto& p : point) {
-        Eigen::Matrix<T, 4, 1> temp = p.getVector4fMap();
-        temp[3] = 1.0;
-        if (fabs(pca_result.dot(temp)) > threshold) {
-            return false;
-        }
+        const Vec3d d = ToVec3d(p) - mean;
+        scatter.noalias() += d * d.transpose();
     }
-    return true;
+    Eigen::SelfAdjointEigenSolver<Mat3d> eig;
+    eig.computeDirect(scatter);
+    if (eig.info() != Eigen::Success) return false;
+    const auto& lambda = eig.eigenvalues();
+    // A line or an isotropic neighbourhood has no reliable surface normal.
+    // A cluster of near-identical repeated returns cannot constrain a
+    // plane. Require real metric support in both tangential directions.
+    const double support = 0.5 * threshold;
+    if (!lambda.allFinite() || lambda[1] < point.size() * support * support ||
+        lambda[1] <= 1e-4 * lambda[2] || lambda[1] <= 10.0 * lambda[0]) return false;
+    const Vec3d normal = eig.eigenvectors().col(0);
+    const double offset = -normal.dot(mean);
+    for (const auto& p : point) {
+        if (std::abs(normal.dot(ToVec3d(p)) + offset) > threshold) return false;
+    }
+    pca_result.template head<3>() = normal.cast<T>();
+    pca_result[3] = static_cast<T>(offset);
+    return pca_result.allFinite();
 }
 
 /// 体素滤波

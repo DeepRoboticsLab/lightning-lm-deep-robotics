@@ -95,7 +95,32 @@ localization map-matching and RViz publication limits. The launcher preserves
 existing runtime YAML and explicit `--config` sampling choices. Sensor calibration
 is unchanged apart from the documented AGX internal-IMU transform.
 
+### Local surfaces
+
+The LiDAR update estimates a plane from the smallest eigenvector of the
+centered point scatter matrix. The normal does not depend on the plane's
+distance from the world origin. The neighborhood needs support in two tangent
+directions and separation between the two smallest eigenvalues. A final
+point-to-plane distance check still applies to every neighbor. Incremental
+map insertion avoids near-duplicates within one tenth of a map voxel when
+a nearest-neighbor result is available.
+
 ### Loop rejection and retries
+
+The loop worker propagates the latest optimized pose through each incoming
+local-odometry increment. It tries at most two nearby, separated historical
+neighborhoods. The age requirement applies to every target frame so the
+query cannot become part of its own target. Registration takes place in
+the historical anchor's IMU frame and accounts for sensor extrinsics.
+If local odometry predicts a separation more than one coarse NDT cell
+smaller than the graph estimate, it supplies the initial transform.
+
+The finest scale must converge. A translation correction greater than
+the coarsest NDT resolution also needs a consistent fit from a separate
+query two keyframes earlier. This guard uses both translation and rotation
+noise scales and the same strict NDT score threshold. The score is not a
+probability. The graph uses analytic Jacobians for the existing right
+rotation perturbation and quaternion-vector error, with serial accumulation.
 
 Miao's incremental path reuses vertex and Hessian-block allocation, but rebuilds
 the active edge list on each initialization. Changing an edge's level must affect
@@ -126,19 +151,36 @@ available to DR consumers. Localization inserts the exact scan anchor before
 its first match, then receives subsequent predictions through IMU callbacks.
 Prediction advances from its own timestamp to the next native IMU timestamp.
 After a correction it starts at scan end, avoiding a second integration of the
-partial interval between the preceding IMU sample and scan end. This corrects
-the separate DR predictor; the scan deskewing and LiDAR correction are unchanged.
+partial interval between the preceding IMU sample and scan end.
 
-`LaserMapping::SyncPackages()` buffers LiDAR and IMU independently. It computes
-the scan end from the scan header plus the last retained point's relative time
-(or the mean scan duration for sparse/short scans), waits until the latest IMU
-timestamp covers that end, and consumes IMU samples through it. Deskewing sorts
-points by relative time and propagates/interpolates motion to the scan-end frame.
-The model needs temporal alignment of the measurements, not exact ROS message
-pairing or simultaneous callback execution.
+`LaserMapping::SyncPackages()` keeps paired LiDAR and time queues. For
+RoboSense scans with a usable time span it selects the latest retained
+firing, even when the last point in storage was acquired earlier. If a
+firing precedes the header, it rebases the scan begin and offsets together,
+preserving each absolute acquisition time. The original header remains the
+stale-input key. A scan without a usable span retains the duration fallback.
+Missing or malformed native timestamp fields and nonfinite offsets are
+rejected. IMU coverage must extend to the scan end. An empty IMU group
+cannot reuse the preceding cloud.
+
+The mapping filter carries the previous IMU input by value. With filtering
+enabled it smooths internal gyro samples using adjacent measurement times
+and preserves the final sample for the next interval. Deskew starts at the
+previous scan end and uses the rotation exponential of angular rate times
+elapsed time. Returns before the earliest available pose knot remain outside
+this compensation interval. Acquisitions spanning an update can therefore
+still have residual distortion.
+
+For a propagation step longer than 100 ms, the mapping filter logs a gap,
+holds orientation and advances position using velocity, propagates uncertainty,
+then resumes with available measurements. This check is on the actual
+integration interval, which may be shorter than the spacing between raw IMU
+samples if a scan boundary splits it. It does not reconstruct missing motion,
+protect the separate high-rate DR predictor, or guarantee recovery after a
+long outage. Check both input counts and map geometry after interruptions.
 
 M20's PointCloud2 `timestamp` is absolute seconds. The preprocessor subtracts
-the scan header and multiplies by 1000 to obtain milliseconds. Livox
+the scan header and multiplies by 1000 to obtain initial offsets in milliseconds. Livox
 `offset_time` is divided by 1,000,000 to obtain milliseconds; the scan header is
 the time origin. `CustomMsg.timebase` is not substituted for a wrong header.
 IMU uses `header.stamp`, angular velocity in rad/s, and acceleration in m/s².
@@ -341,6 +383,8 @@ constraints are in `AGENTS.md`.
 Point-cloud filtering shares one helper. Ordinary clouds retain PCL's filtering
 path; clouds whose grid would overflow PCL's signed 32-bit indices use sorted
 sparse 64-bit coordinate tuples and the same centroid calculation instead.
+Both paths zero the centroid timestamp because it has no unique firing time.
+Input point times remain available for synchronization and deskew before filtering.
 This preserves leaf size while keeping memory proportional to input points,
 including fine loop-closure submaps and large map exports. Non-finite points are
 reported and excluded; invalid leaf sizes or coordinates outside the supported

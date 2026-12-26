@@ -1,4 +1,6 @@
 #include "pointcloud_preprocess.h"
+#include <algorithm>
+#include <cmath>
 #include <execution>
 
 #include <glog/logging.h>
@@ -84,6 +86,18 @@ void PointCloudPreprocess::RoboSenseHandler(const sensor_msgs::msg::PointCloud2:
     cloud_out_.clear();
     cloud_full_.clear();
 
+    // A missing or incompatible field would leave the custom double
+    // uninitialized after conversion. Reject the scan before reading it.
+    using Field = sensor_msgs::msg::PointField;
+    const auto named = [](const Field &field) { return field.name == "timestamp"; };
+    const auto it = std::find_if(msg->fields.begin(), msg->fields.end(), named);
+    if (it == msg->fields.end() || it->datatype != Field::FLOAT64 || it->count != 1 ||
+        it->offset > msg->point_step || msg->point_step - it->offset < sizeof(double) ||
+        std::count_if(msg->fields.begin(), msg->fields.end(), named) != 1) {
+        LOG(WARNING) << "Expected one native RoboSense timestamp field (float64)";
+        return;
+    }
+
     pcl::PointCloud<PointType> pl_orig;
     pcl::fromROSMsg(*msg, pl_orig);
     int plsize = pl_orig.size();
@@ -109,7 +123,17 @@ void PointCloudPreprocess::RoboSenseHandler(const sensor_msgs::msg::PointCloud2:
         added_pt.z = pl_orig.points[i].z;
         added_pt.intensity = pl_orig.points[i].intensity;
 
-        added_pt.timestamp = (pl_orig.points[i].timestamp - head_time) * 1e3;  //  / 1e6;  // curvature unit: ms
+        // Validate the actual clock before the caller commits this header to
+        // the monotonic input queue. A missing clock is not a zero offset.
+        const double firing_time = pl_orig.points[i].timestamp;
+        if (!std::isfinite(firing_time) || firing_time < 0.0 ||
+            (firing_time == 0.0 && head_time > 0.0) ||
+            !std::isfinite((firing_time - head_time) * 1e3)) {
+            LOG(WARNING) << "Discarding RoboSense scan with invalid return time";
+            cloud_out_.clear();
+            return;
+        }
+        added_pt.timestamp = (firing_time - head_time) * 1e3;  //  / 1e6;  // curvature unit: ms
 
         cloud_out_.points.push_back(added_pt);
     }
