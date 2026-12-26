@@ -33,13 +33,14 @@ class LoopClosing {
         double ndt_score_th_ = 0.6;  // ndt位姿分值
 
         /// 图优化权重
+        // EdgeSE3 uses quaternion vector residuals, half the physical angle for small rotations.
         double motion_trans_noise_ = 0.1;               // 位移权重
-        double motion_rot_noise_ = 3.0 * M_PI / 180.0;  // 旋转权重
+        double motion_rot_noise_ = 0.035 * M_PI / 180.0;  // 旋转权重
 
         double loop_trans_noise_ = 0.2;               // 位移权重
-        double loop_rot_noise_ = 3.0 * M_PI / 180.0;  // 旋转权重
+        double loop_rot_noise_ = 0.35 * M_PI / 180.0;  // 旋转权重
 
-        double rk_loop_th_ = 5.2 / 5;  // 回环的RK阈值
+        double rk_loop_th_ = 3.5;  // 回环的RK阈值
 
         bool with_height_ = true;
         bool optimize_on_every_keyframe_ = true;

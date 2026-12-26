@@ -64,7 +64,7 @@ This model does not lock height or remove the need for IMU timestamps/gyro data.
 | File | `config/m20_pro.yaml` | `config/mid360.yaml` |
 | LiDAR type | 3 / RoboSense PointCloud2 | 1 / Livox CustomMsg |
 | Motion model | `inertial` | `constant_velocity` |
-| IMU filtering | true | false |
+| IMU filtering | false | false |
 | Point sampling | every 6th | every 4th |
 | Blind distance | 0.5 m | 0.1 m |
 | Scan / map voxel | 0.5 m / 0.5 m | 0.5 m / 0.5 m |
@@ -80,6 +80,11 @@ This model does not lock height or remove the need for IMU timestamps/gyro data.
 Extrinsics use `p_imu = R_imu_lidar p_lidar + t_imu_lidar`. The Mid360 translation
 belongs to the reference mounting, not the product specification. Calibrate a new
 installation; do not change these values as a cosmetic reconstruction fix.
+
+The optional IMU filter limits angular acceleration before deskew. It can
+attenuate rapid real turns. Both presets now pass the measured angular
+velocities to integration. This retains gyro spikes too, so inspect noise
+and timestamps on new equipment. M20 still uses inertial propagation.
 
 Both presets disable Anderson acceleration (`use_aa`), fixed-height loop priors,
 2D localization projection, and g2p5 output. They enable loop closure and the 3D
@@ -97,13 +102,40 @@ is unchanged apart from the documented AGX internal-IMU transform.
 
 ### Loop rejection and retries
 
+The search ranks historical poses by horizontal distance, suppresses
+temporally adjacent candidates and tries up to three neighborhoods.
+The configured range is an upper bound. The local search is capped at
+28 m so the candidate lies inside the occupancy volume. The historical
+submap uses up to ten frames on either side. The query uses up to seven
+trailing frames. A temporal split prevents any frame from contributing
+to both sides. Local motion comes from LIO. The initial relative transform
+comes from the optimized poses.
+
+In the historical sensor frame, each occupied cubic metre gets one vote.
+An 80 m cube and 10 m query margin bound the memory and search. Require at
+least 100 occupied query cells. For up to 768 deterministic samples, test
+integer translations within ±10 m per axis, preferring smaller shifts on
+ties. Require 55% overlap before NDT refinement at 3, 2 and 1 m. Every
+stage must be finite and the last must converge. Reject a translation
+over 1.5 m from the seed or a total correction over 10 m or 6° before
+the strict NDT score gate. Large drift, sparse data and repetitive
+geometry can still prevent recognition or produce ambiguous matches.
+
+The first pose fixes the graph coordinate system. A soft tilt term uses
+the projection perpendicular to gravity in each later sensor frame. It
+does not measure yaw, altitude or position. The two presets keep the
+constant-height prior off. EdgeSE3 uses the vector part of a quaternion.
+Its small-angle residual scales are 0.035° for relative motion and 0.35°
+for loops. New loop constraints use a Huber kernel with delta 3.5.
+Compare the squared residual against delta squared after optimization.
+
 Miao's incremental path reuses vertex and Hessian-block allocation, but rebuilds
 the active edge list on each initialization. Changing an edge's level must affect
 both the cost and Hessian in subsequent solves; retaining the edge in the graph
 does not make it active. All allocated Hessian blocks are cleared before each
 linearization. The mapping backend marks outliers inactive, restores the estimates
 from before that solve, and solves again before writing optimized keyframe poses.
-This removes rejected constraints without retaining their free-gauge displacement.
+This removes rejected constraints and their influence on the initial estimate.
 It does not establish that every surviving loop is geometrically correct.
 
 Successful loops retain the `loop_kf_gap` cooldown. Failed attempts instead use
@@ -130,15 +162,25 @@ partial interval between the preceding IMU sample and scan end. This corrects
 the separate DR predictor; the scan deskewing and LiDAR correction are unchanged.
 
 `LaserMapping::SyncPackages()` buffers LiDAR and IMU independently. It computes
-the scan end from the scan header plus the last retained point's relative time
-(or the mean scan duration for sparse/short scans), waits until the latest IMU
+the scan end from the buffered time origin and final point offset
+(with a mean-duration fallback for sparse or short non-RoboSense scans), waits until the latest IMU
 timestamp covers that end, and consumes IMU samples through it. Deskewing sorts
 points by relative time and propagates/interpolates motion to the scan-end frame.
-The model needs temporal alignment of the measurements, not exact ROS message
-pairing or simultaneous callback execution.
+The model requires temporally aligned measurements. Callback times can differ.
 
 M20's PointCloud2 `timestamp` is absolute seconds. The preprocessor subtracts
-the scan header and multiplies by 1000 to obtain milliseconds. Livox
+the scan header and multiplies by 1000 to obtain milliseconds. For standard
+RoboSense input, the header alone does not determine scan order. Reject
+nonfinite coordinates and offsets, points farther than one second from
+the header, and points at or before the previous accepted end. Require
+two distinct acquisition times. Use the previous end as the new time origin
+for contiguous data, or use the earliest point on startup or after a gap of
+at least half a second. Rebase offsets without changing their acquisition
+times. Move the latest point to the back before IMU synchronization. This
+means a late header does not discard the advancing part of a sweep. The
+filter cannot retroactively integrate late points from an earlier window.
+
+Livox
 `offset_time` is divided by 1,000,000 to obtain milliseconds; the scan header is
 the time origin. `CustomMsg.timebase` is not substituted for a wrong header.
 IMU uses `header.stamp`, angular velocity in rad/s, and acceleration in m/s².
@@ -151,7 +193,7 @@ their driver/time source. Synchronizing host arrival times or publishing `/clock
 does not correct wrong acquisition times. Playback rate changes scheduling while
 leaving stored sensor timestamps intact.
 
-Rejecting a backwards LiDAR header must preserve cloud/time queue pairing.
+Backwards LiDAR headers alone do not establish that a full scan is stale.
 Office and Library F contain 53 and 191 such headers respectively. Count received
 messages separately from processed scans. Online localization also retries a
 waiting LiDAR scan when IMU arrives; map matching uses the actual LIO scan-end

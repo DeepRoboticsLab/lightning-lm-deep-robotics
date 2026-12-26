@@ -1,5 +1,7 @@
 #include <pcl/common/transforms.h>
 #include <yaml-cpp/yaml.h>
+#include <algorithm>
+#include <cmath>
 #include <fstream>
 
 #include "common/options.h"
@@ -383,20 +385,51 @@ void LaserMapping::ProcessPointCloud2(const sensor_msgs::msg::PointCloud2::Share
         [&, this]() {
             scan_count_++;
             double timestamp = ToSec(msg->header.stamp);
-            if (timestamp < last_timestamp_lidar_) {
-                LOG(ERROR) << "lidar loop back, dt: " << timestamp - last_timestamp_lidar_;
-                return;
-            }
-
-            LOG(INFO) << "get cloud at " << std::setprecision(14) << timestamp
-                      << ", latest imu: " << last_timestamp_imu_;
-
             CloudPtr cloud(new PointCloudType());
             preprocess_->Process(msg, cloud);
-
+            if (preprocess_->GetLidarType() == LidarType::ROBOSENSE) {
+                // The header may name a late packet of the preceding revolution.
+                // The filter has already integrated through the last accepted end.
+                // Keep only measurements we can still deskew, in acquisition time.
+                auto &points = cloud->points;
+                const double previous = last_timestamp_lidar_;
+                const auto stale = [timestamp, previous](const PointType &point) {
+                    const double ms = point.timestamp;
+                    return !std::isfinite(ms) || std::abs(ms) > 1000.0 ||
+                           timestamp + ms * 1e-3 <= previous || !std::isfinite(point.x) ||
+                           !std::isfinite(point.y) || !std::isfinite(point.z);
+                };
+                points.erase(std::remove_if(points.begin(), points.end(), stale), points.end());
+                if (points.size() < 2) {
+                    LOG(WARNING) << "Discard stale or invalid RoboSense scan";
+                    return;
+                }
+                cloud->width = points.size();
+                const auto earlier = [](const PointType &a, const PointType &b) { return a.timestamp < b.timestamp; };
+                const auto bounds = std::minmax_element(points.begin(), points.end(), earlier);
+                const double start = timestamp + bounds.first->timestamp * 1e-3;
+                const double end = timestamp + bounds.second->timestamp * 1e-3;
+                if (end <= start) {
+                    LOG(WARNING) << "Missing RoboSense acquisition interval";
+                    return;
+                }
+                // SyncPackages reads the final offset before IMU deskew sorts the scan.
+                std::iter_swap(bounds.second, points.end() - 1);
+                const double origin = previous > 0 && start - previous < 0.5 ? previous : start;
+                for (auto &point : points) point.timestamp += (timestamp - origin) * 1e3;
+                timestamp = origin;
+                last_timestamp_lidar_ = end;
+            } else {
+                if (timestamp < last_timestamp_lidar_) {
+                    LOG(ERROR) << "lidar loop back, dt: " << timestamp - last_timestamp_lidar_;
+                    return;
+                }
+                last_timestamp_lidar_ = timestamp;
+            }
+            LOG(INFO) << "get cloud at " << std::setprecision(14) << timestamp
+                      << ", latest imu: " << last_timestamp_imu_;
             lidar_buffer_.push_back(cloud);
             time_buffer_.push_back(timestamp);
-            last_timestamp_lidar_ = timestamp;
         },
         "Preprocess (Standard)");
 }
@@ -466,7 +499,8 @@ bool LaserMapping::SyncPackages() {
         if (measures_.scan_->points.size() <= 1) {
             LOG(WARNING) << "Too few input point cloud!";
             lidar_end_time_ = measures_.lidar_begin_time_ + lidar_mean_scantime_;
-        } else if (measures_.scan_->points.back().timestamp / double(1000) < 0.5 * lidar_mean_scantime_) {
+        } else if (preprocess_->GetLidarType() != LidarType::ROBOSENSE &&
+                   measures_.scan_->points.back().timestamp / double(1000) < 0.5 * lidar_mean_scantime_) {
             lidar_end_time_ = measures_.lidar_begin_time_ + lidar_mean_scantime_;
         } else {
             scan_num_++;
