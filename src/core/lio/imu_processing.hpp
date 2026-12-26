@@ -196,9 +196,11 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
     Vec3d gyro = Vec3d::Zero();
 
     if (use_imu_filter_) {
-        for (auto &imu : v_imu) {
-            auto imu_f = filter_.Filter(*imu);
-            *imu = imu_f;
+        // v_imu[0] is last_imu_ carried over from the previous scan and was already filtered;
+        // only filter newly arrived samples into copies to avoid double-filtering & mutating shared IMUs.
+        for (size_t i = 1; i < v_imu.size(); ++i) {
+            auto filtered_imu = std::make_shared<lightning::IMU>(filter_.Filter(*v_imu[i]));
+            v_imu[i] = filtered_imu;
         }
     }
 
@@ -264,7 +266,7 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
     kf_state.Predict(dt, Q_, gyro, acc);
 
     imu_state = kf_state.GetX();
-    last_imu_ = meas.imu_.back();
+    last_imu_ = v_imu.back();
     last_lidar_end_time_ = pcl_end_time;
 
     /*** sort point clouds by offset time ***/
@@ -294,7 +296,9 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
              * Note: Compensation direction is INVERSE of Frame's moving direction
              * So if we want to compensate a point at timestamp-i to the frame-e
              * p_compensate = R_imu_e ^ T * (R_i * P_i + T_ei) where T_ei is represented in global frame */
-            Mat3d R_i(R_imu * math::exp(angvel_avr, dt).matrix());
+            // Use exact Sophus SO3::exp(omega * dt) instead of math::exp(omega, dt)
+            // (math::exp omits the 1/2 quaternion half-angle factor, causing 2x deskew over-rotation).
+            Mat3d R_i(R_imu * SO3::exp(angvel_avr * dt).matrix());
 
             Vec3d P_i(it_pcl->x, it_pcl->y, it_pcl->z);
             Vec3d T_ei(pos_imu + vel_imu * dt + 0.5 * acc_imu * dt * dt - imu_state.pos_);

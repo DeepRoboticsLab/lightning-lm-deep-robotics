@@ -254,7 +254,8 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
     flg_EKF_inited_ = (measures_.lidar_begin_time_ - first_lidar_time_) >= fasterlio::INIT_TIME;
 
     /// downsample
-    scan_down_body_ = VoxelGrid(scan_undistort_, voxel_scan_.getLeafSize()[0]);
+    const float base_leaf = voxel_scan_.getLeafSize()[0];
+    scan_down_body_ = VoxelGrid(scan_undistort_, base_leaf);
 
     int cur_pts = scan_down_body_->size();
     if (cur_pts < 5) {
@@ -262,10 +263,13 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
         return false;
     }
 
-    if (cur_pts < (scan_undistort_->size() * 0.1)) {
-        /// 降采样太狠了,有效点数不够，用
-
-        scan_down_body_ = VoxelGrid(scan_undistort_, 0.1f);
+    // Only refine voxelization when the downsampled scan is genuinely sparse;
+    // unbounded 0.1 m fallback on dense outdoor scans causes >5x per-scan CPU spikes
+    // and single-core sensor input queue overflow.
+    constexpr int kSparseScanPtThreshold = 400;
+    if (cur_pts < kSparseScanPtThreshold && cur_pts < static_cast<int>(scan_undistort_->size() * 0.1)) {
+        const float refined_leaf = std::max(0.25f, base_leaf * 0.5f);
+        scan_down_body_ = VoxelGrid(scan_undistort_, refined_leaf);
         cur_pts = scan_down_body_->size();
     }
 

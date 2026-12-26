@@ -32,14 +32,16 @@ class LoopClosing {
         double max_range_ = 30.0;    // 候选帧的最大距离
         double ndt_score_th_ = 0.6;  // ndt位姿分值
 
-        /// 图优化权重
-        double motion_trans_noise_ = 0.1;               // 位移权重
-        double motion_rot_noise_ = 3.0 * M_PI / 180.0;  // 旋转权重
+        /// 图优化权重 (calibrated to EdgeSE3 quaternion-imag 0.5*theta error convention)
+        double motion_trans_noise_ = 0.06;               // XY odometry trans noise per KF (m)
+        double motion_z_noise_ = 0.04;                   // Z odometry trans noise per KF (m)
+        double motion_rot_noise_ = 0.45 * M_PI / 180.0;  // odometry rot noise per KF (rad)
 
-        double loop_trans_noise_ = 0.2;               // 位移权重
-        double loop_rot_noise_ = 3.0 * M_PI / 180.0;  // 旋转权重
+        double loop_trans_noise_ = 0.15;               // XY loop trans noise (m)
+        double loop_z_noise_ = 0.08;                   // Z loop trans noise (m)
+        double loop_rot_noise_ = 1.2 * M_PI / 180.0;   // loop rot noise (rad)
 
-        double rk_loop_th_ = 5.2 / 5;  // 回环的RK阈值
+        double rk_loop_th_ = 9.0;  // 6-DOF chi2 Cauchy threshold (robust kernel kept active)
 
         bool with_height_ = true;
         bool optimize_on_every_keyframe_ = true;
@@ -55,6 +57,9 @@ class LoopClosing {
     void AddKF(Keyframe::Ptr kf);
     void WaitUntilIdle() { kf_thread_.WaitUntilIdle(); }
 
+    /// Run final bounded return-segment loop check and global pose-graph polish before map export.
+    void Finalize();
+
     /// 如果检测到新地回环并发生了优化，则调用回调
     using LoopClosedCallback = std::function<void()>;
     void SetLoopClosedCB(LoopClosedCallback cb) { loop_cb_ = cb; }
@@ -62,7 +67,7 @@ class LoopClosing {
    protected:
     void HandleKF(Keyframe::Ptr kf);
 
-    void DetectLoopCandidates();
+    void DetectLoopCandidates(bool force_check = false);
 
     /// 计算回环候选位姿
     void ComputeLoopCandidates();
@@ -71,7 +76,7 @@ class LoopClosing {
     void ComputeForCandidate(LoopCandidate& c);
 
     /// 优化位姿
-    void PoseOptimization();
+    void PoseOptimization(bool final_polish = false);
 
     Options options_;
 
