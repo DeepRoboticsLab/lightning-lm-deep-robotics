@@ -46,6 +46,9 @@ bool SlamSystem::Init(const std::string& yaml_path) {
         options.online_mode_ = options_.online_mode_;
         lc_ = std::make_shared<LoopClosing>(options);
         lc_->Init(yaml_path);
+        if (options_.online_mode_) {
+            lc_->SetBacklogCallback([this]() { return sensor_queue_.QueuedCount(); });
+        }
     }
 
     if (options_.with_visualization_) {
@@ -178,7 +181,7 @@ void SlamSystem::SaveMap(const SaveMapService::Request::SharedPtr request,
 
 bool SlamSystem::SaveMap(const std::string& path) {
     sensor_queue_.WaitUntilIdle();
-    if (lc_) lc_->WaitUntilIdle();
+    if (lc_) lc_->Flush();
     if (lio_->GetAllKeyframes().empty()) {
         LOG(ERROR) << "No keyframes to save; provide LiDAR and IMU data first";
         return false;
