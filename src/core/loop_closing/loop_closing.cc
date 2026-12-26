@@ -474,7 +474,7 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
     pcl::transformPointCloud(*eval_src_local, *eval_src_aligned, T12_final.matrix());
 
     const OverlapStats ov = ComputeCloudOverlap(eval_tgt, eval_src_aligned, 0.5f, 0.5f);
-    if (ov.evaluated < 40 || ov.inlier_ratio < 0.42 || ov.median_dist > 0.22) {
+    if (ov.evaluated < 40 || ov.inlier_ratio < 0.35 || ov.median_dist > 0.25) {
         LOG(INFO) << "reject candidate (" << c.idx1_ << "," << c.idx2_
                   << ") overlap gate: ratio=" << ov.inlier_ratio << " med=" << ov.median_dist
                   << "m ndt=" << last_score;
@@ -601,12 +601,13 @@ void LoopClosing::PoseOptimization(bool final_polish) {
     }
 
     for (const auto& e : edge_loops_) {
-        if (e->Level() == 0 && e->GetVertex(1)->GetId() == cur_kf_->GetID()) {
+        if (e->Level() == 0 && static_cast<size_t>(e->GetVertex(1)->GetId()) == cur_kf_->GetID()) {
             last_loop_kf_ = cur_kf_;
             break;
         }
     }
 
+    const size_t active_loops = edge_loops_.size() - static_cast<size_t>(cnt_outliers);
     if (options_.verbose_) {
         LOG(INFO) << "loop outliers: " << cnt_outliers << "/" << edge_loops_.size();
     }
@@ -621,7 +622,7 @@ void LoopClosing::PoseOptimization(bool final_polish) {
         loop_cb_();
     }
 
-    LOG(INFO) << "optimize finished, loops: " << edge_loops_.size()
+    LOG(INFO) << "optimize finished, loops: " << active_loops << "/" << edge_loops_.size()
               << (final_polish ? " (final polish)" : "");
 }
 

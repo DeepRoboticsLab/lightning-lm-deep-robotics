@@ -321,6 +321,9 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
 
 inline void ImuProcess::Process(const MeasureGroup &meas, ESKF &kf_state, CloudPtr &scan) {
     if (meas.imu_.empty()) {
+        if (scan) {
+            scan->clear();
+        }
         return;
     }
 

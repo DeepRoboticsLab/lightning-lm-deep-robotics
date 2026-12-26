@@ -96,20 +96,29 @@ void PointCloudPreprocess::RoboSenseHandler(const sensor_msgs::msg::PointCloud2:
             continue;
         }
 
-        double range = pl_orig.points[i].x * pl_orig.points[i].x + pl_orig.points[i].y * pl_orig.points[i].y +
-                       pl_orig.points[i].z * pl_orig.points[i].z;
+        const auto &pt = pl_orig.points[i];
+        if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z)) {
+            continue;
+        }
+
+        double range = static_cast<double>(pt.x) * pt.x + static_cast<double>(pt.y) * pt.y +
+                       static_cast<double>(pt.z) * pt.z;
 
         if (range < (blind_ * blind_)) {
             continue;
         }
 
         PointType added_pt;
-        added_pt.x = pl_orig.points[i].x;
-        added_pt.y = pl_orig.points[i].y;
-        added_pt.z = pl_orig.points[i].z;
-        added_pt.intensity = pl_orig.points[i].intensity;
+        added_pt.x = pt.x;
+        added_pt.y = pt.y;
+        added_pt.z = pt.z;
+        added_pt.intensity = std::isfinite(pt.intensity) ? pt.intensity : 0.0f;
 
-        added_pt.timestamp = (pl_orig.points[i].timestamp - head_time) * 1e3;  //  / 1e6;  // curvature unit: ms
+        double dt_ms = std::isfinite(pt.timestamp) ? (pt.timestamp - head_time) * 1e3 : 0.0;
+        if (dt_ms < -500.0 || dt_ms > 500.0) {
+            dt_ms = 0.0;
+        }
+        added_pt.timestamp = dt_ms;  // curvature unit: ms
 
         cloud_out_.points.push_back(added_pt);
     }
