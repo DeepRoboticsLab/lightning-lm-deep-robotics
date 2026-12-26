@@ -4,6 +4,7 @@
 
 #include "core/loop_closing/loop_closing.h"
 #include <chrono>
+#include <cmath>
 #include "common/keyframe.h"
 #include "common/loop_candidate.h"
 #include "utils/pointcloud_utils.h"
@@ -15,6 +16,7 @@
 #include "core/robust_kernel/cauchy.h"
 #include "core/types/edge_se3.h"
 #include "core/types/edge_se3_height_prior.h"
+#include "core/types/edge_se3_prior.h"
 #include "core/types/vertex_se3.h"
 #include "io/yaml_io.h"
 
@@ -172,31 +174,30 @@ void LoopClosing::ComputeLoopCandidates() {
 
 void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
     LOG(INFO) << "aligning " << c.idx1_ << " with " << c.idx2_;
-    const int submap_idx_range = 40;
+    const int target_submap_range = 20;
+    const int source_submap_range = 6;
     auto kf1 = all_keyframes_.at(c.idx1_), kf2 = all_keyframes_.at(c.idx2_);
 
-    auto build_submap = [this](int given_id, bool build_in_world) -> CloudPtr {
+    auto build_submap = [this](int given_id, int idx_begin, int idx_end, int step, bool build_in_world) -> CloudPtr {
         CloudPtr submap(new PointCloudType);
-        for (int idx = -submap_idx_range; idx < submap_idx_range; idx += 4) {
+        const SE3 Tw_ref_inv = all_keyframes_.at(given_id)->GetLIOPose().inverse();
+        for (int idx = idx_begin; idx <= idx_end; idx += step) {
             int id = idx + given_id;
-            if (id < 0 || id >= all_keyframes_.size()) {
+            if (id < 0 || id >= static_cast<int>(all_keyframes_.size())) {
                 continue;
             }
 
             auto kf = all_keyframes_[id];
             CloudPtr cloud = kf->GetCloud();
 
-            // RemoveGround(cloud, 0.1);
-
-            if (cloud->empty()) {
+            if (!cloud || cloud->empty()) {
                 continue;
             }
 
-            // 转到世界系下
+            // 转到世界系或参考关键帧局部系下
             SE3 Twb = kf->GetLIOPose();
-
             if (!build_in_world) {
-                Twb = all_keyframes_.at(given_id)->GetLIOPose().inverse() * Twb;
+                Twb = Tw_ref_inv * Twb;
             }
 
             CloudPtr cloud_trans(new PointCloudType);
@@ -207,16 +208,22 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
         return submap;
     };
 
-    auto submap_kf1 = build_submap(kf1->GetID(), true);
+    auto submap_kf1 = build_submap(kf1->GetID(), -target_submap_range, target_submap_range, 2, true);
+    auto submap_kf2 = build_submap(kf2->GetID(), -source_submap_range, 0, 2, false);
+    if (submap_kf2->empty()) {
+        submap_kf2 = kf2->GetCloud();
+    }
 
-    CloudPtr submap_kf2 = kf2->GetCloud();
-
-    if (submap_kf1->empty() || submap_kf2->empty()) {
+    if (submap_kf1->empty() || !submap_kf2 || submap_kf2->empty()) {
         c.ndt_score_ = 0;
         return;
     }
 
-    Mat4f Tw2 = kf2->GetLIOPose().matrix().cast<float>();
+    // Use the graph-optimized relative pose mapped into kf1's LIO frame so NDT starts
+    // in the same 3D Z/XY basin as submap_kf1 even after prior loop closures.
+    const SE3 T_12_init = kf1->GetOptPose().inverse() * kf2->GetOptPose();
+    const SE3 Tw2_init = kf1->GetLIOPose() * T_12_init;
+    Mat4f Tw2 = Tw2_init.matrix().cast<float>();
 
     /// 不同分辨率下的匹配
     CloudPtr output(new PointCloudType);
@@ -224,7 +231,9 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
 
     CloudPtr rough_map1, rough_map2;
 
-    for (auto& r : res) {
+    bool final_converged = false;
+    for (size_t stage = 0; stage < res.size(); ++stage) {
+        const double r = res[stage];
         pcl::NormalDistributionsTransform<PointType, PointType> ndt;
         ndt.setTransformationEpsilon(0.05);
         ndt.setStepSize(0.7);
@@ -233,17 +242,42 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
         ndt.setResolution(r);
         rough_map1 = VoxelGrid(submap_kf1, r * 0.1);
         rough_map2 = VoxelGrid(submap_kf2, r * 0.1);
+        if (!rough_map1 || rough_map1->empty() || !rough_map2 || rough_map2->empty()) {
+            c.ndt_score_ = 0;
+            return;
+        }
         ndt.setInputTarget(rough_map1);
         ndt.setInputSource(rough_map2);
 
         ndt.align(*output, Tw2);
-        Tw2 = ndt.getFinalTransformation();
+        const Mat4f next_Tw2 = ndt.getFinalTransformation();
+        if (!next_Tw2.allFinite()) {
+            c.ndt_score_ = 0;
+            return;
+        }
+        Tw2 = next_Tw2;
 
         c.ndt_score_ = ndt.getTransformationProbability();
+        if (stage + 1 == res.size()) {
+            final_converged = ndt.hasConverged();
+        }
+    }
+
+    if (!final_converged || !std::isfinite(c.ndt_score_)) {
+        c.ndt_score_ = 0;
+        return;
     }
 
     Mat4d T = Tw2.cast<double>();
+    if (!T.allFinite()) {
+        c.ndt_score_ = 0;
+        return;
+    }
     Quatd q(T.block<3, 3>(0, 0));
+    if (q.norm() < 1e-6 || !q.coeffs().allFinite()) {
+        c.ndt_score_ = 0;
+        return;
+    }
     q.normalize();
     Vec3d t = T.block<3, 1>(0, 3);
 
@@ -262,6 +296,16 @@ void LoopClosing::PoseOptimization() {
 
     optimizer_->AddVertex(v);
     kf_vert_.emplace_back(v);
+
+    // Anchor the first keyframe with a unary SE3 prior (safe in incremental mode)
+    // to eliminate 6-DoF gauge freedom without using unsupported fixed vertices.
+    if (kf_vert_.size() == 1) {
+        auto anchor = std::make_shared<miao::EdgeSE3Prior>();
+        anchor->SetVertex(0, v);
+        anchor->SetMeasurement(cur_kf_->GetOptPose());
+        anchor->SetInformation(Mat6d::Identity() * 1e6);
+        optimizer_->AddEdge(anchor);
+    }
 
     /// 上一个关键帧的运动约束
     /// TODO 3D激光最好是跟前面多个帧都有关联
@@ -325,28 +369,36 @@ void LoopClosing::PoseOptimization() {
     /// remove outliers
     int cnt_outliers = 0;
     bool rejected = false;
+    bool accepted_new_loop = false;
     for (auto& e : edge_loops_) {
         if (e->Level() != 0) {
             ++cnt_outliers;
             continue;
         }
-        if (e->GetRobustKernel() == nullptr) {
+        auto rk = e->GetRobustKernel();
+        if (rk == nullptr) {
             continue;
         }
 
-        if (!std::isfinite(e->Chi2()) || e->Chi2() > e->GetRobustKernel()->Delta()) {
+        const double chi2_th = rk->Delta() * rk->Delta();
+        if (!std::isfinite(e->Chi2()) || e->Chi2() > chi2_th) {
             e->SetLevel(1);
             rejected = true;
             cnt_outliers++;
         } else {
             e->SetRobustKernel(nullptr);
+            accepted_new_loop = true;
         }
     }
 
-    // Publish/export a solution that no longer contains the rejected constraints.
+    // Publish/export a solution that removes rejected constraints and polishes
+    // newly accepted loop edges without Cauchy downweighting.
     if (rejected) {
         // Avoid retaining the free graph's gauge shift from a rejected solve.
         for (size_t i = 0; i < kf_vert_.size(); ++i) kf_vert_[i]->SetEstimate(before_solve[i]);
+        optimizer_->InitializeOptimization();
+        optimizer_->Optimize(20);
+    } else if (accepted_new_loop) {
         optimizer_->InitializeOptimization();
         optimizer_->Optimize(20);
     }
