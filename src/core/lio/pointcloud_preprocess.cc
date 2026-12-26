@@ -1,5 +1,7 @@
 #include "pointcloud_preprocess.h"
+#include <cmath>
 #include <execution>
+#include <limits>
 
 #include <glog/logging.h>
 
@@ -12,6 +14,7 @@ void PointCloudPreprocess::Set(LidarType lid_type, double bld, int pfilt_num) {
 }
 
 void PointCloudPreprocess::Process(const sensor_msgs::msg::PointCloud2 ::SharedPtr &msg, PointCloudType::Ptr &pcl_out) {
+    has_scan_begin_time_ = false;
     switch (lidar_type_) {
         case LidarType::ROBOSENSE:
             RoboSenseHandler(msg);
@@ -89,27 +92,60 @@ void PointCloudPreprocess::RoboSenseHandler(const sensor_msgs::msg::PointCloud2:
     int plsize = pl_orig.size();
     cloud_out_.reserve(plsize);
 
-    double head_time = msg->header.stamp.sec + msg->header.stamp.nanosec / 1e9;
+    const double head_time = msg->header.stamp.sec + msg->header.stamp.nanosec / 1e9;
 
-    for (int i = 0; i < pl_orig.points.size(); i++) {
-        if (i % point_filter_num_ != 0) {
+    // Derive true scan begin and end times from actual per-point absolute timestamps.
+    // Dual-LiDAR merged PointCloud2 streams (e.g., M20 Pro front+rear RoboSense) can
+    // span 200ms across two radars, flip header.stamp between scan-start and scan-end,
+    // or produce slightly earlier header.stamp on 3-sweep merged packets while max_pt_time
+    // remains strictly monotonic (+100ms per scan).
+    double min_pt_time = std::numeric_limits<double>::infinity();
+    double max_pt_time = -std::numeric_limits<double>::infinity();
+    for (int i = 0; i < plsize; i += point_filter_num_) {
+        const auto &pt = pl_orig.points[i];
+        if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z) || !std::isfinite(pt.timestamp)) {
+            continue;
+        }
+        const double range = pt.x * pt.x + pt.y * pt.y + pt.z * pt.z;
+        if (range < (blind_ * blind_)) {
+            continue;
+        }
+        if (pt.timestamp > 1e6 && std::abs(pt.timestamp - head_time) < 1.0) {
+            if (pt.timestamp < min_pt_time) min_pt_time = pt.timestamp;
+            if (pt.timestamp > max_pt_time) max_pt_time = pt.timestamp;
+        }
+    }
+
+    double base_time = head_time;
+    if (std::isfinite(min_pt_time) && std::isfinite(max_pt_time) && max_pt_time >= min_pt_time) {
+        base_time = min_pt_time;
+        last_scan_begin_time_ = min_pt_time;
+        last_scan_end_time_ = max_pt_time;
+        has_scan_begin_time_ = true;
+    }
+
+    for (int i = 0; i < plsize; i += point_filter_num_) {
+        const auto &pt = pl_orig.points[i];
+        if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z) || !std::isfinite(pt.timestamp)) {
             continue;
         }
 
-        double range = pl_orig.points[i].x * pl_orig.points[i].x + pl_orig.points[i].y * pl_orig.points[i].y +
-                       pl_orig.points[i].z * pl_orig.points[i].z;
-
+        const double range = pt.x * pt.x + pt.y * pt.y + pt.z * pt.z;
         if (range < (blind_ * blind_)) {
             continue;
         }
 
-        PointType added_pt;
-        added_pt.x = pl_orig.points[i].x;
-        added_pt.y = pl_orig.points[i].y;
-        added_pt.z = pl_orig.points[i].z;
-        added_pt.intensity = pl_orig.points[i].intensity;
+        const double offset_ms = (pt.timestamp - base_time) * 1e3;
+        if (has_scan_begin_time_ && (offset_ms < -1.0 || offset_ms > 500.0)) {
+            continue;
+        }
 
-        added_pt.timestamp = (pl_orig.points[i].timestamp - head_time) * 1e3;  //  / 1e6;  // curvature unit: ms
+        PointType added_pt;
+        added_pt.x = pt.x;
+        added_pt.y = pt.y;
+        added_pt.z = pt.z;
+        added_pt.intensity = pt.intensity;
+        added_pt.timestamp = has_scan_begin_time_ ? std::max(0.0, offset_ms) : offset_ms;  // curvature unit: ms
 
         cloud_out_.points.push_back(added_pt);
     }
