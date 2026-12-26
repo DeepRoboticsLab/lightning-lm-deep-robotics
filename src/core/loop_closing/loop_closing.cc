@@ -3,7 +3,9 @@
 //
 
 #include "core/loop_closing/loop_closing.h"
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include "common/keyframe.h"
 #include "common/loop_candidate.h"
 #include "utils/pointcloud_utils.h"
@@ -147,18 +149,18 @@ void LoopClosing::DetectLoopCandidates(bool ignore_cooldown) {
         const double d0 =
             (kfs_mapping.front()->GetOptPose().translation() - cur_kf_->GetOptPose().translation()).head<2>().norm();
         const bool origin_cooled =
-            !last_origin_loop_kf_ || (cur_kf_->GetID() - last_origin_loop_kf_->GetID()) > options_.loop_kf_gap_;
+            !last_origin_loop_kf_ || static_cast<int>(cur_kf_->GetID() - last_origin_loop_kf_->GetID()) > options_.loop_kf_gap_;
         if (d0 < 3.5 && origin_cooled) {
             origin_return = true;
         }
     }
 
     if (!ignore_cooldown && !origin_return) {
-        if (last_loop_kf_ && (cur_kf_->GetID() - last_loop_kf_->GetID()) <= options_.loop_kf_gap_) {
+        if (last_loop_kf_ && static_cast<int>(cur_kf_->GetID() - last_loop_kf_->GetID()) <= options_.loop_kf_gap_) {
             LOG(INFO) << "skip because last loop kf: " << last_loop_kf_->GetID();
             return;
         }
-        if (last_attempt_kf_ && cur_kf_->GetID() - last_attempt_kf_->GetID() < options_.loop_retry_kf_gap_) {
+        if (last_attempt_kf_ && static_cast<int>(cur_kf_->GetID() - last_attempt_kf_->GetID()) < options_.loop_retry_kf_gap_) {
             return;
         }
     }
@@ -420,6 +422,7 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
 
         auto [inlier_ratio, mean_dist] = eval_overlap_on(kdtree, output, 0.64f);
         double gicp_dt = 0.0, gicp_dz = 0.0, gicp_dr = 0.0;
+        bool gicp_accepted = false;
 
         // Refine promising candidates with plane-to-plane GICP on tight, low-drift
         // local submaps (+-6 / +-4 KFs, step=1, 0.20m voxel) so long-window LIO pitch
@@ -460,6 +463,7 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
                             CloudPtr rough_g(new PointCloudType);
                             pcl::transformPointCloud(*rough_map2, *rough_g, T_g.cast<float>());
                             auto [g_inl, g_md] = eval_overlap_on(kdtree, rough_g, 0.64f);
+                            gicp_accepted = true;
                             gicp_dt = step_t;
                             gicp_dz = T12_g.translation().z() - T12_est.translation().z();
                             gicp_dr = step_r;
@@ -484,11 +488,15 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
                   << " gicp_dt=" << gicp_dt << " gicp_dz=" << gicp_dz << " gicp_dr=" << gicp_dr;
         const bool large_corr = (delta_r_deg > 4.0 || delta_xy > 8.0);
         const bool is_origin = (c.idx1_ < 15);
-        const double min_score = large_corr ? std::max(options_.ndt_score_th_, 0.85)
-                                            : (is_origin ? options_.ndt_score_th_ : std::max(options_.ndt_score_th_, 0.80));
-        const double min_inlier = large_corr ? 0.78 : (is_origin ? 0.55 : 0.76);
-        const double max_mean_d = large_corr ? 0.235 : (is_origin ? 0.28 : 0.24);
-        if (c.ndt_score_ < min_score || inlier_ratio < min_inlier || mean_dist > max_mean_d) {
+        const double min_score = is_origin ? std::max(options_.ndt_score_th_, 0.80)
+                                           : (large_corr ? std::max(options_.ndt_score_th_, 0.85)
+                                                         : std::max(options_.ndt_score_th_, 0.80));
+        const double min_inlier = is_origin ? 0.58 : (large_corr ? 0.78 : 0.76);
+        const double max_mean_d = is_origin ? 0.30 : (large_corr ? 0.235 : 0.24);
+        const bool need_gicp_confirm =
+            (large_corr && !is_origin && !gicp_accepted) ||
+            (large_corr && is_origin && !gicp_accepted && c.ndt_score_ < 1.5);
+        if (c.ndt_score_ < min_score || inlier_ratio < min_inlier || mean_dist > max_mean_d || need_gicp_confirm) {
             LOG(WARNING) << "lc reject candidate " << c.idx1_ << "->" << c.idx2_
                          << " low 3D overlap: s=" << c.ndt_score_
                          << " inlier=" << inlier_ratio << " mean_d=" << mean_dist;
@@ -621,7 +629,7 @@ void LoopClosing::PoseOptimization(bool add_vertex, bool force_optimize) {
         optimizer_->Optimize(40);
     }
     for (const auto& e : edge_loops_) {
-        if (e->Level() == 0 && e->GetVertex(1)->GetId() == cur_kf_->GetID()) {
+        if (e->Level() == 0 && e->GetVertex(1)->GetId() == static_cast<int>(cur_kf_->GetID())) {
             last_loop_kf_ = cur_kf_;
             if (e->GetVertex(0)->GetId() <= 2) {
                 last_origin_loop_kf_ = cur_kf_;
