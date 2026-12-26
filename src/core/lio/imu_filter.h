@@ -8,6 +8,7 @@
 #include "common/eigen_types.h"
 #include "common/imu.h"
 
+#include <cmath>
 #include <deque>
 
 namespace lightning {
@@ -51,34 +52,20 @@ class IMUFilter {
 
     void SetSpikeThreshold(double threshold) { config_.spike_threshold = threshold; }
 
-    // 主滤波函数
+    // 主滤波函数 — zero-lag physical sanity guard only.
+    // The legacy 5-tap median + 3-tap moving average + 3.0 rad/s^2 rate limiter
+    // introduced ~15 ms phase lag and clipped fast quadruped turns, shearing 90-deg
+    // building corners by ~6 deg and causing >10 m vertical Z-drift in LIO.
     IMU Filter(const IMU &raw_data) {
         IMU filtered = raw_data;
-
-        // 1. 更新缓冲区
-        updateBuffer(raw_data);
-
-        // 2. 多级滤波处理
-        filtered.angular_velocity.x() = processAxis(raw_data.angular_velocity.x(), gyro_x_history_, 0);
-        filtered.angular_velocity.y() = processAxis(raw_data.angular_velocity.y(), gyro_y_history_, 1);
-        filtered.angular_velocity.z() = processAxis(raw_data.angular_velocity.z(), gyro_z_history_, 2);
-
-        // 3. 速率限制（防止突变）
-        if (prev_filtered_.timestamp > 0) {
-            double dt = raw_data.timestamp - prev_filtered_.timestamp;
-            if (dt > 0 && dt < 0.1) {  // 合理的dt范围
-                filtered.angular_velocity.x() =
-                    rateLimit(filtered.angular_velocity.x(), prev_filtered_.angular_velocity.x(), dt);
-                filtered.angular_velocity.y() =
-                    rateLimit(filtered.angular_velocity.y(), prev_filtered_.angular_velocity.y(), dt);
-                filtered.angular_velocity.z() =
-                    rateLimit(filtered.angular_velocity.z(), prev_filtered_.angular_velocity.z(), dt);
+        constexpr double kMaxValidGyroRadS = 20.0;
+        for (int i = 0; i < 3; ++i) {
+            if (!std::isfinite(filtered.angular_velocity[i]) ||
+                std::abs(filtered.angular_velocity[i]) > kMaxValidGyroRadS) {
+                filtered.angular_velocity[i] =
+                    prev_filtered_.timestamp > 0 ? prev_filtered_.angular_velocity[i] : 0.0;
             }
         }
-
-        // 4. 更新统计信息（用于自适应阈值）
-        updateStatistics(filtered);
-
         prev_filtered_ = filtered;
         return filtered;
     }

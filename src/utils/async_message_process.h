@@ -5,6 +5,7 @@
 #pragma once
 
 #include <glog/logging.h>
+#include <atomic>
 #include <condition_variable>
 #include <functional>
 #include <limits>
@@ -52,6 +53,7 @@ class AsyncMessageProcess {
     /// 退出
     void Quit();
     void WaitUntilIdle();
+    size_t QueuedCount() const { return queued_count_.load(std::memory_order_relaxed); }
 
     /// 清空跳帧计数器，下一个数据会立即执行
     void CleanSkipCnt();
@@ -72,6 +74,7 @@ class AsyncMessageProcess {
     bool processing_ = false;
     struct Entry { T message; size_t bytes; };
     std::deque<Entry> msg_buffer_;
+    std::atomic<size_t> queued_count_{0};
     size_t queued_bytes_ = 0;
     size_t max_bytes_ = std::numeric_limits<size_t>::max();
     bool exit_flag_ = false;
@@ -115,6 +118,7 @@ void AsyncMessageProcess<T>::ProcLoop() {
         // immediately instead of remaining alive for a whole queued batch.
         auto entry = std::move(msg_buffer_.front());
         msg_buffer_.pop_front();
+        queued_count_.store(msg_buffer_.size(), std::memory_order_relaxed);
         queued_bytes_ -= entry.bytes;
         processing_ = true;
         lock.unlock();
@@ -155,6 +159,7 @@ void AsyncMessageProcess<T>::AddMessage(const T& msg, size_t bytes) {
     if (dropped) LOG(ERROR) << name_ << " queue overflow: dropped " << dropped
                             << " oldest messages; reduce input rate or processing load";
     msg_buffer_.push_back({msg, bytes});
+    queued_count_.store(msg_buffer_.size(), std::memory_order_relaxed);
     queued_bytes_ += bytes;
     cv_msg_.notify_one();
 }

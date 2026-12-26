@@ -254,7 +254,8 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
     flg_EKF_inited_ = (measures_.lidar_begin_time_ - first_lidar_time_) >= fasterlio::INIT_TIME;
 
     /// downsample
-    scan_down_body_ = VoxelGrid(scan_undistort_, voxel_scan_.getLeafSize()[0]);
+    const float scan_leaf = voxel_scan_.getLeafSize()[0];
+    scan_down_body_ = VoxelGrid(scan_undistort_, scan_leaf);
 
     int cur_pts = scan_down_body_->size();
     if (cur_pts < 5) {
@@ -262,11 +263,42 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
         return false;
     }
 
-    if (cur_pts < (scan_undistort_->size() * 0.1)) {
-        /// 降采样太狠了,有效点数不够，用
-
-        scan_down_body_ = VoxelGrid(scan_undistort_, 0.1f);
-        cur_pts = scan_down_body_->size();
+    if (cur_pts < 600 && scan_leaf > 0.26f) {
+        /// When the default voxel grid yields sparse geometry (e.g. open roads, curbs,
+        /// or single-side visibility), refine only points beyond 2.5 m at half the leaf
+        /// size while keeping near-field (< 2.5 m) at scan_leaf so dense close-range
+        /// ground returns never drown out distant wall/structure constraints.
+        CloudPtr far_pts(new PointCloudType());
+        far_pts->reserve(scan_undistort_->size());
+        constexpr float kNearRadius2 = 2.5f * 2.5f;
+        constexpr float kBodyRadius2 = 1.2f * 1.2f;
+        constexpr float kGroundZMax = -0.20f;
+        for (const auto &pt : scan_undistort_->points) {
+            const float r2 = pt.x * pt.x + pt.y * pt.y + pt.z * pt.z;
+            if (r2 >= kNearRadius2 || (r2 >= kBodyRadius2 && pt.z >= kGroundZMax)) {
+                far_pts->points.push_back(pt);
+            }
+        }
+        if (!far_pts->empty()) {
+            far_pts->width = far_pts->size();
+            far_pts->height = 1;
+            far_pts->is_dense = false;
+            CloudPtr far_down = VoxelGrid(far_pts, scan_leaf * 0.5f);
+            CloudPtr merged(new PointCloudType());
+            merged->reserve(scan_down_body_->size() + far_down->size());
+            for (const auto &pt : scan_down_body_->points) {
+                const float r2 = pt.x * pt.x + pt.y * pt.y + pt.z * pt.z;
+                if (r2 < kNearRadius2 && (r2 < kBodyRadius2 || pt.z < kGroundZMax)) {
+                    merged->points.push_back(pt);
+                }
+            }
+            *merged += *far_down;
+            merged->width = merged->size();
+            merged->height = 1;
+            merged->is_dense = false;
+            scan_down_body_ = merged;
+            cur_pts = scan_down_body_->size();
+        }
     }
 
     scan_down_world_->resize(cur_pts);
@@ -382,21 +414,35 @@ void LaserMapping::ProcessPointCloud2(const sensor_msgs::msg::PointCloud2::Share
     Timer::Evaluate(
         [&, this]() {
             scan_count_++;
+            CloudPtr cloud(new PointCloudType());
+            preprocess_->Process(msg, cloud);
+
             double timestamp = ToSec(msg->header.stamp);
-            if (timestamp < last_timestamp_lidar_) {
-                LOG(ERROR) << "lidar loop back, dt: " << timestamp - last_timestamp_lidar_;
-                return;
+            if (preprocess_->HasScanBeginTime()) {
+                timestamp = preprocess_->LastScanBeginTime();
+                const double end_ts = preprocess_->LastScanEndTime();
+                // Order merged multi-LiDAR scans by their monotonic scan-end time rather
+                // than scan-start time, so 200ms merged sweeps containing late points from
+                // the previous cycle are never falsely discarded as loop-backs.
+                if (end_ts <= last_timestamp_lidar_end_ + 1e-4) {
+                    LOG(ERROR) << "lidar loop back, dt: " << end_ts - last_timestamp_lidar_end_;
+                    return;
+                }
+                last_timestamp_lidar_end_ = end_ts;
+                last_timestamp_lidar_ = std::max(last_timestamp_lidar_, timestamp);
+            } else {
+                if (timestamp < last_timestamp_lidar_) {
+                    LOG(ERROR) << "lidar loop back, dt: " << timestamp - last_timestamp_lidar_;
+                    return;
+                }
+                last_timestamp_lidar_ = timestamp;
             }
 
             LOG(INFO) << "get cloud at " << std::setprecision(14) << timestamp
                       << ", latest imu: " << last_timestamp_imu_;
 
-            CloudPtr cloud(new PointCloudType());
-            preprocess_->Process(msg, cloud);
-
             lidar_buffer_.push_back(cloud);
             time_buffer_.push_back(timestamp);
-            last_timestamp_lidar_ = timestamp;
         },
         "Preprocess (Standard)");
 }
@@ -466,13 +512,21 @@ bool LaserMapping::SyncPackages() {
         if (measures_.scan_->points.size() <= 1) {
             LOG(WARNING) << "Too few input point cloud!";
             lidar_end_time_ = measures_.lidar_begin_time_ + lidar_mean_scantime_;
-        } else if (measures_.scan_->points.back().timestamp / double(1000) < 0.5 * lidar_mean_scantime_) {
-            lidar_end_time_ = measures_.lidar_begin_time_ + lidar_mean_scantime_;
         } else {
-            scan_num_++;
-            lidar_end_time_ = measures_.lidar_begin_time_ + measures_.scan_->points.back().timestamp / double(1000);
-            lidar_mean_scantime_ +=
-                (measures_.scan_->points.back().timestamp / double(1000) - lidar_mean_scantime_) / scan_num_;
+            double max_offset_s = 0.0;
+            for (const auto &pt : measures_.scan_->points) {
+                const double off_s = pt.timestamp / double(1000);
+                if (off_s > max_offset_s && off_s <= 0.5) {
+                    max_offset_s = off_s;
+                }
+            }
+            if (max_offset_s < 0.5 * lidar_mean_scantime_) {
+                lidar_end_time_ = measures_.lidar_begin_time_ + lidar_mean_scantime_;
+            } else {
+                scan_num_++;
+                lidar_end_time_ = measures_.lidar_begin_time_ + max_offset_s;
+                lidar_mean_scantime_ += (max_offset_s - lidar_mean_scantime_) / scan_num_;
+            }
         }
 
         lo::lidar_time_interval = lidar_mean_scantime_;
@@ -732,6 +786,9 @@ CloudPtr LaserMapping::GetGlobalMap(bool use_lio_pose, bool use_voxel, float res
 
     for (auto &kf : all_keyframes_) {
         CloudPtr cloud = kf->GetCloud();
+        if (!cloud || cloud->empty()) {
+            continue;
+        }
 
         CloudPtr cloud_filter(new PointCloudType);
 
@@ -740,6 +797,9 @@ CloudPtr LaserMapping::GetGlobalMap(bool use_lio_pose, bool use_voxel, float res
 
         } else {
             cloud_filter = cloud;
+        }
+        if (!cloud_filter || cloud_filter->empty()) {
+            continue;
         }
 
         CloudPtr cloud_trans(new PointCloudType);
