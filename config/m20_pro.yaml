@@ -19,7 +19,7 @@ fasterlio:
   ivox_nearby_type: 18
   esti_plane_threshold: 0.1
   use_aa: false
-  imu_filter: true
+  imu_filter: false
   motion_model: inertial
   kf_dis_th: 2.0
   kf_angle_th: 15.0

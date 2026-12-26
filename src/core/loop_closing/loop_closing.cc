@@ -3,7 +3,9 @@
 //
 
 #include "core/loop_closing/loop_closing.h"
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include "common/keyframe.h"
 #include "common/loop_candidate.h"
 #include "utils/pointcloud_utils.h"
@@ -12,13 +14,65 @@
 #include <pcl/registration/ndt.h>
 
 #include "core/opti_algo/algo_select.h"
-#include "core/robust_kernel/cauchy.h"
+#include "core/robust_kernel/huber.h"
 #include "core/types/edge_se3.h"
 #include "core/types/edge_se3_height_prior.h"
 #include "core/types/vertex_se3.h"
+#include "core/types/edge_se3_prior.h"
 #include "io/yaml_io.h"
 
 namespace lightning {
+
+namespace {
+// Search translations in the historical sensor frame. Binary occupancy
+// gives a wall and a dense ground return equal votes per occupied voxel.
+// Bound both the search volume and the number of query votes.
+bool SeedTranslation(const CloudPtr& target, const CloudPtr& source, Mat4f& pose) {
+    constexpr int side = 80, radius = 10;
+    constexpr int plane = side * side;
+    auto index = [](int x, int y, int z) { return (z * side + y) * side + x; };
+    auto raster = [&](const CloudPtr& cloud, const Mat4f& tf, int margin) {
+        std::vector<unsigned char> grid(side * plane, 0);
+        for (const auto& point : cloud->points) {
+            const Eigen::Vector4f p = tf * Eigen::Vector4f(point.x, point.y, point.z, 1.0f);
+            if (!p.allFinite() || p.head<3>().cwiseAbs().maxCoeff() >= side / 2 - margin) continue;
+            const int x = static_cast<int>(std::floor(p.x())) + side / 2;
+            const int y = static_cast<int>(std::floor(p.y())) + side / 2;
+            const int z = static_cast<int>(std::floor(p.z())) + side / 2;
+            grid[index(x, y, z)] = 1;
+        }
+        return grid;
+    };
+    const auto reference = raster(target, Mat4f::Identity(), 0);
+    const auto moving = raster(source, pose, radius);
+    std::vector<int> occupied;
+    for (int k = 0; k < static_cast<int>(moving.size()); ++k) {
+        if (moving[k]) occupied.push_back(k);
+    }
+    if (occupied.size() < 100) return false;
+    std::vector<int> samples;
+    const size_t stride = (occupied.size() + 767) / 768;
+    for (size_t i = 0; i < occupied.size(); i += stride) samples.push_back(occupied[i]);
+    int best = 0;
+    Eigen::Vector3i shift = Eigen::Vector3i::Zero();
+    for (int z = -radius; z <= radius; ++z) {
+        for (int y = -radius; y <= radius; ++y) {
+            for (int x = -radius; x <= radius; ++x) {
+                const int offset = index(x, y, z);
+                int votes = 0;
+                for (int k : samples) votes += reference[k + offset];
+                if (votes > best || (votes == best && x * x + y * y + z * z < shift.squaredNorm())) {
+                    best = votes;
+                    shift = Eigen::Vector3i(x, y, z);
+                }
+            }
+        }
+    }
+    if (best < 0.55 * samples.size()) return false;
+    pose.block<3, 1>(0, 3) += shift.cast<float>();
+    return true;
+}
+}  // namespace
 
 LoopClosing::~LoopClosing() {
     if (options_.online_mode_) {
@@ -103,9 +157,6 @@ void LoopClosing::HandleKF(Keyframe::Ptr kf) {
 void LoopClosing::DetectLoopCandidates() {
     candidates_.clear();
 
-    auto& kfs_mapping = all_keyframes_;
-    Keyframe::Ptr check_first = nullptr;
-
     if (last_loop_kf_ && (cur_kf_->GetID() - last_loop_kf_->GetID()) <= options_.loop_kf_gap_) {
         LOG(INFO) << "skip because last loop kf: " << last_loop_kf_->GetID();
         return;
@@ -114,28 +165,27 @@ void LoopClosing::DetectLoopCandidates() {
         return;
     }
 
-    for (auto kf : kfs_mapping) {
-        if (check_first != nullptr && abs(int(kf->GetID() - check_first->GetID())) <= options_.min_id_interval_) {
-            // 同条轨迹内，跳过一定的ID区间
-            continue;
-        }
-
-        if (abs(int(kf->GetID() - cur_kf_->GetID())) < options_.closest_id_th_) {
-            /// 在同一条轨迹中，如果间隔太近，就不考虑回环
-            break;
-        }
-
-        Vec3d dt = kf->GetOptPose().translation() - cur_kf_->GetOptPose().translation();
-        double t2d = dt.head<2>().norm();  // x-y distance
-        double range_th = options_.max_range_;
-
-        if (t2d < range_th) {
-            LoopCandidate c(kf->GetID(), cur_kf_->GetID());
-            c.Tij_ = kf->GetLIOPose().inverse() * cur_kf_->GetLIOPose();
-
-            candidates_.emplace_back(c);
-            check_first = kf;
-        }
+    // Select the closest member of each pass, rather than the first
+    // historical keyframe that happens to fall within the search radius.
+    const int current = static_cast<int>(cur_kf_->GetID());
+    const SE3 query = cur_kf_->GetOptPose();
+    std::vector<std::pair<double, int>> nearby;
+    for (int i = 0; i <= current - std::max(1, options_.closest_id_th_); ++i) {
+        const Vec3d delta = all_keyframes_[i]->GetOptPose().translation() - query.translation();
+        const double distance = delta.head<2>().norm();
+        if (distance < std::min(options_.max_range_, 28.0)) nearby.emplace_back(distance, i);
+    }
+    std::sort(nearby.begin(), nearby.end());
+    for (const auto& entry : nearby) {
+        const int id = entry.second;
+        const auto same_pass = [&](const LoopCandidate& c) {
+            return std::abs(id - static_cast<int>(c.idx1_)) <= options_.min_id_interval_;
+        };
+        if (std::any_of(candidates_.begin(), candidates_.end(), same_pass)) continue;
+        LoopCandidate candidate(id, current);
+        candidate.Tij_ = all_keyframes_[id]->GetOptPose().inverse() * query;
+        candidates_.push_back(candidate);
+        if (candidates_.size() == 3) break;
     }
 
     if (!candidates_.empty()) {
@@ -172,55 +222,43 @@ void LoopClosing::ComputeLoopCandidates() {
 
 void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
     LOG(INFO) << "aligning " << c.idx1_ << " with " << c.idx2_;
-    const int submap_idx_range = 40;
-    auto kf1 = all_keyframes_.at(c.idx1_), kf2 = all_keyframes_.at(c.idx2_);
-
-    auto build_submap = [this](int given_id, bool build_in_world) -> CloudPtr {
+    // Registration and its seed are expressed in the historical sensor
+    // frame. Use raw local motion within each submap, with a strict temporal
+    // split so that a scan can never match a copy of itself.
+    const int split = static_cast<int>((c.idx1_ + c.idx2_) / 2);
+    auto local_map = [this](int center, int first, int last) {
         CloudPtr submap(new PointCloudType);
-        for (int idx = -submap_idx_range; idx < submap_idx_range; idx += 4) {
-            int id = idx + given_id;
-            if (id < 0 || id >= all_keyframes_.size()) {
-                continue;
-            }
-
-            auto kf = all_keyframes_[id];
-            CloudPtr cloud = kf->GetCloud();
-
-            // RemoveGround(cloud, 0.1);
-
-            if (cloud->empty()) {
-                continue;
-            }
-
-            // 转到世界系下
-            SE3 Twb = kf->GetLIOPose();
-
-            if (!build_in_world) {
-                Twb = all_keyframes_.at(given_id)->GetLIOPose().inverse() * Twb;
-            }
-
-            CloudPtr cloud_trans(new PointCloudType);
-            pcl::transformPointCloud(*cloud, *cloud_trans, Twb.matrix());
-
-            *submap += *cloud_trans;
+        const SE3 origin = all_keyframes_.at(center)->GetLIOPose().inverse();
+        PointCloudType cloud;
+        for (int i = first; i <= last; ++i) {
+            auto& kf = all_keyframes_.at(i);
+            if (kf->GetCloud()->empty()) continue;
+            const SE3 relative = origin * kf->GetLIOPose();
+            pcl::transformPointCloud(*kf->GetCloud(), cloud, relative.matrix());
+            *submap += cloud;
         }
         return submap;
     };
-
-    auto submap_kf1 = build_submap(kf1->GetID(), true);
-
-    CloudPtr submap_kf2 = kf2->GetCloud();
+    const int target = static_cast<int>(c.idx1_), source = static_cast<int>(c.idx2_);
+    auto submap_kf1 = local_map(target, std::max(0, target - 10), std::min(split, target + 10));
+    auto submap_kf2 = local_map(source, std::max(split + 1, source - 6), source);
 
     if (submap_kf1->empty() || submap_kf2->empty()) {
         c.ndt_score_ = 0;
         return;
     }
 
-    Mat4f Tw2 = kf2->GetLIOPose().matrix().cast<float>();
+    Mat4f estimate = c.Tij_.matrix().cast<float>();
 
+    if (!SeedTranslation(submap_kf1, submap_kf2, estimate)) {
+        c.ndt_score_ = 0;
+        return;
+    }
+
+    const Vec3d seed = estimate.block<3, 1>(0, 3).cast<double>();
     /// 不同分辨率下的匹配
     CloudPtr output(new PointCloudType);
-    std::vector<double> res{10.0, 5.0, 2.0, 1.0};
+    std::vector<double> res{3.0, 2.0, 1.0};
 
     CloudPtr rough_map1, rough_map2;
 
@@ -236,23 +274,32 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
         ndt.setInputTarget(rough_map1);
         ndt.setInputSource(rough_map2);
 
-        ndt.align(*output, Tw2);
-        Tw2 = ndt.getFinalTransformation();
+        ndt.align(*output, estimate);
+        if ((!ndt.hasConverged() && r == res.back()) || !ndt.getFinalTransformation().allFinite()) {
+            c.ndt_score_ = 0;
+            return;
+        }
+        estimate = ndt.getFinalTransformation();
 
         c.ndt_score_ = ndt.getTransformationProbability();
     }
 
-    Mat4d T = Tw2.cast<double>();
+    Mat4d T = estimate.cast<double>();
     Quatd q(T.block<3, 3>(0, 0));
     q.normalize();
     Vec3d t = T.block<3, 1>(0, 3);
 
-    c.Tij_ = kf1->GetLIOPose().inverse() * SE3(q, t);
-
-    // pcl::io::savePCDFileBinaryCompressed(
-    //     "./data/lc_" + std::to_string(c.idx1_) + "_" + std::to_string(c.idx2_) + "_out.pcd", *output);
-    // pcl::io::savePCDFileBinaryCompressed(
-    //     "./data/lc_" + std::to_string(c.idx1_) + "_" + std::to_string(c.idx2_) + "_tgt.pcd", *rough_map1);
+    const SE3 measured(q, t);
+    const SE3 correction = c.Tij_.inverse() * measured;
+    // A distant unrelated facade may also produce a high NDT score.
+    if (!std::isfinite(c.ndt_score_) || (t - seed).norm() > 1.5 || correction.translation().norm() > 10.0 ||
+        correction.so3().log().norm() > 6.0 * M_PI / 180.0) {
+        c.ndt_score_ = 0;
+        return;
+    }
+    LOG(INFO) << "loop correction " << c.idx1_ << " " << c.idx2_ << ": "
+              << correction.translation().transpose() << " angle " << correction.so3().log().norm();
+    c.Tij_ = measured;
 }
 
 void LoopClosing::PoseOptimization() {
@@ -260,6 +307,8 @@ void LoopClosing::PoseOptimization() {
     v->SetId(cur_kf_->GetID());
     v->SetEstimate(cur_kf_->GetOptPose());
 
+    // Fix only the graph gauge. Later poses keep all six degrees of freedom.
+    v->SetFixed(kf_vert_.empty());
     optimizer_->AddVertex(v);
     kf_vert_.emplace_back(v);
 
@@ -281,6 +330,22 @@ void LoopClosing::PoseOptimization() {
         }
     }
 
+    // Gravity observes tilt, not heading or elevation. Penalize only the
+    // component of the local rotation error perpendicular to measured gravity.
+    const SE3 raw = cur_kf_->GetLIOPose();
+    const Vec3d gravity = cur_kf_->GetState().grav_.vec_;
+    if (!v->Fixed() && gravity.allFinite() && gravity.norm() > 1e-6) {
+        const Vec3d axis = raw.so3().inverse() * gravity.normalized();
+        constexpr double sigma = 0.35 * M_PI / 180.0;
+        Mat6d tilt_info = Mat6d::Zero();
+        tilt_info.bottomRightCorner<3, 3>() = (Mat3d::Identity() - axis * axis.transpose()) / (sigma * sigma);
+        auto prior = std::make_shared<miao::EdgeSE3Prior>();
+        prior->SetVertex(0, v);
+        prior->SetMeasurement(raw);
+        prior->SetInformation(tilt_info);
+        optimizer_->AddEdge(prior);
+    }
+
     if (options_.with_height_) {
         /// 高度约束
         auto e = std::make_shared<miao::EdgeHeightPrior>();
@@ -298,7 +363,7 @@ void LoopClosing::PoseOptimization() {
         e->SetMeasurement(c.Tij_);
         e->SetInformation(info_loops_);
 
-        auto rk = std::make_shared<miao::RobustKernelCauchy>();
+        auto rk = std::make_shared<miao::RobustKernelHuber>();
         rk->SetDelta(options_.rk_loop_th_);
         e->SetRobustKernel(rk);
 
@@ -334,7 +399,7 @@ void LoopClosing::PoseOptimization() {
             continue;
         }
 
-        if (!std::isfinite(e->Chi2()) || e->Chi2() > e->GetRobustKernel()->Delta()) {
+        if (!std::isfinite(e->Chi2()) || e->Chi2() > std::pow(e->GetRobustKernel()->Delta(), 2)) {
             e->SetLevel(1);
             rejected = true;
             cnt_outliers++;
