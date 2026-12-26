@@ -115,6 +115,35 @@ OverlapStats ComputeCloudOverlap(const CloudPtr& target, const CloudPtr& source_
     return stats;
 }
 
+// Guard against PCL 1.12 VoxelGridCovariance empty-centroid-tree SIGSEGV:
+// PCL's default min_points_per_voxel_ is 6; if fewer than kMinVoxels cells of
+// size `res` contain >= 6 finite points, VoxelGridCovariance produces an empty
+// KdTreeFLANN and NDT::computeDerivatives dereferences an empty vector.
+size_t CountDenseNdtVoxels(const CloudPtr& cloud, float res, int min_pts_per_voxel = 6) {
+    if (!cloud || cloud->empty() || res <= 0.0f) {
+        return 0;
+    }
+    const float inv_r = 1.0f / res;
+    std::unordered_map<int64_t, int> counts;
+    counts.reserve(cloud->size() / 4 + 16);
+    for (const auto& pt : cloud->points) {
+        if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z)) {
+            continue;
+        }
+        const int ix = static_cast<int>(std::floor(pt.x * inv_r));
+        const int iy = static_cast<int>(std::floor(pt.y * inv_r));
+        const int iz = static_cast<int>(std::floor(pt.z * inv_r));
+        ++counts[PackVoxelKey(ix, iy, iz)];
+    }
+    size_t valid = 0;
+    for (const auto& kv : counts) {
+        if (kv.second >= min_pts_per_voxel) {
+            ++valid;
+        }
+    }
+    return valid;
+}
+
 }  // namespace
 
 LoopClosing::~LoopClosing() {
@@ -364,21 +393,31 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
     CloudPtr rough_map2;
     double last_score = 0.0;
     bool converged = false;
+    int levels_run = 0;
 
     for (const double r : res) {
+        const float leaf = static_cast<float>(std::max(0.05, r * 0.1));
+        rough_map1 = VoxelGrid(submap_kf1, leaf);
+        rough_map2 = VoxelGrid(submap_kf2, leaf);
+        if (!rough_map1 || !rough_map2 || rough_map1->size() < 30 || rough_map2->size() < 20) {
+            if (levels_run > 0) {
+                break;  // Keep best converged coarser-level transform on sparse submaps
+            }
+            c.ndt_score_ = 0.0;
+            return;
+        }
+        if (CountDenseNdtVoxels(rough_map1, static_cast<float>(r), 6) < 10) {
+            if (levels_run > 0) {
+                break;
+            }
+            continue;
+        }
+
         pcl::NormalDistributionsTransform<PointType, PointType> ndt;
         ndt.setTransformationEpsilon(0.01);
         ndt.setStepSize(0.5);
         ndt.setMaximumIterations(40);
         ndt.setResolution(static_cast<float>(r));
-
-        const float leaf = static_cast<float>(std::max(0.2, r * 0.15));
-        rough_map1 = VoxelGrid(submap_kf1, leaf);
-        rough_map2 = VoxelGrid(submap_kf2, leaf);
-        if (!rough_map1 || !rough_map2 || rough_map1->size() < 30 || rough_map2->size() < 20) {
-            c.ndt_score_ = 0.0;
-            return;
-        }
 
         ndt.setInputTarget(rough_map1);
         ndt.setInputSource(rough_map2);
@@ -392,9 +431,10 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
         T12_cur = T_next;
         last_score = ndt.getTransformationProbability();
         converged = ndt.hasConverged();
+        ++levels_run;
     }
 
-    if (!converged || !std::isfinite(last_score) || !T12_cur.allFinite()) {
+    if (levels_run == 0 || !converged || !std::isfinite(last_score) || !T12_cur.allFinite()) {
         c.ndt_score_ = 0.0;
         return;
     }
