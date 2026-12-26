@@ -8,6 +8,7 @@
 #include "common/eigen_types.h"
 #include "common/imu.h"
 
+#include <cmath>
 #include <deque>
 
 namespace lightning {
