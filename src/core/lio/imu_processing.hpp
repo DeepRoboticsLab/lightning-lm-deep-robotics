@@ -8,6 +8,7 @@
 #include <cmath>
 #include <deque>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <vector>
 
@@ -59,7 +60,7 @@ class ImuProcess {
     static inline constexpr int max_init_count_ = 20;
 
     PointCloudType::Ptr cur_pcl_un_ = nullptr;
-    lightning::IMUPtr last_imu_ = nullptr;
+    IMU last_imu_;
     std::deque<lightning::IMUPtr> imu_queue_;
 
     std::vector<Pose6D> imu_pose_;
@@ -89,7 +90,6 @@ inline ImuProcess::ImuProcess() : b_first_frame_(true), imu_need_init_(true) {
     cov_bias_acc_ = Vec3d(0.0001, 0.0001, 0.0001);
     mean_acc_ = Vec3d(0, 0, -1.0);
     mean_gyr_ = Vec3d(0, 0, 0);
-    last_imu_.reset(new lightning::IMU());
 }
 
 inline ImuProcess::~ImuProcess() {}
@@ -103,7 +103,9 @@ inline void ImuProcess::Reset() {
     init_iter_num_ = 1;
     imu_queue_.clear();
     imu_pose_.clear();
-    last_imu_.reset(new lightning::IMU());
+    last_imu_ = IMU{};
+    last_lidar_end_time_ = 0.0;
+    filter_ = IMUFilter{};
     cur_pcl_un_.reset(new PointCloudType());
 }
 
@@ -155,7 +157,7 @@ inline void ImuProcess::IMUInit(const MeasureGroup &meas, ESKF &kf_state, int &N
 
     auto init_state = kf_state.GetX();
     init_state.timestamp_ = meas.imu_.back()->timestamp;
-    init_state.grav_ = S2(-mean_acc_ / mean_acc_.norm() * G_m_s2);
+    init_state.grav_ = S2(-mean_acc_ / mean_acc_.norm() * S2::length_);
     init_state.bg_ = mean_gyr_;
     init_state.offset_t_lidar_ = t_lidar_mu_;
     init_state.offset_R_lidar_ = R_lidar_imu_;
@@ -169,15 +171,25 @@ inline void ImuProcess::IMUInit(const MeasureGroup &meas, ESKF &kf_state, int &N
     init_P(18, 18) = init_P(19, 19) = init_P(20, 20) = 0.001;
     init_P(21, 21) = init_P(22, 22) = 0.00001;
     kf_state.ChangeP(init_P);
-
-    last_imu_ = meas.imu_.back();
 }
 
 inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, CloudPtr &pcl_out) {
     /*** add the imu_ of the last frame-tail to the of current frame-head ***/
-    auto v_imu = meas.imu_;
-    v_imu.push_front(last_imu_);
-    const double &imu_end_time = v_imu.back()->timestamp;
+    // Leave each group's last sample unchanged: it has no future neighbour
+    // inside this synchronized input. Its value is reused at the next seam.
+    std::vector<IMU> v_imu;
+    v_imu.reserve(meas.imu_.size() + 1);
+    v_imu.push_back(last_imu_);
+    for (size_t i = 0; i < meas.imu_.size(); ++i) {
+        const IMU &sample = *meas.imu_[i];
+        if (use_imu_filter_ && i + 1 < meas.imu_.size()) {
+            const IMU &prev = i ? *meas.imu_[i - 1] : last_imu_;
+            v_imu.push_back(filter_.Centered(prev, sample, *meas.imu_[i + 1]));
+        } else {
+            v_imu.push_back(sample);
+        }
+    }
+    const double imu_end_time = v_imu.back().timestamp;
 
     const double &pcl_beg_time = meas.lidar_begin_time_;
     const double &pcl_end_time = meas.lidar_end_time_;
@@ -185,7 +197,10 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
     /*** Initialize IMU pose ***/
     auto imu_state = kf_state.GetX();
     imu_pose_.clear();
-    imu_pose_.emplace_back(0.0, acc_s_last_, angvel_last_, imu_state.vel_, imu_state.pos_, imu_state.rot_.matrix());
+    // The first knot belongs to the preceding scan end, which need not
+    // coincide with this header (e.g. after a stale LiDAR message).
+    imu_pose_.emplace_back(last_lidar_end_time_ - pcl_beg_time, acc_s_last_, angvel_last_,
+                           imu_state.vel_, imu_state.pos_, imu_state.rot_.matrix());
 
     /*** forward propagation at each imu_ point ***/
     Vec3d angvel_avr, acc_avr, acc_imu, vel_imu, pos_imu;
@@ -195,25 +210,45 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
     Vec3d acc = Vec3d::Zero();
     Vec3d gyro = Vec3d::Zero();
 
-    if (use_imu_filter_) {
-        for (auto &imu : v_imu) {
-            auto imu_f = filter_.Filter(*imu);
-            *imu = imu_f;
-        }
-    }
+    // Do not stretch a single accelerometer reading across a missing packet
+    // burst. Between observations propagate the last velocity with uncertain
+    // orientation; normal IMU propagation resumes at the next sample.
+    const auto coast = [&](double gap, double until) {
+        LOG(ERROR) << "get abnormal dt: " << gap << ", no IMU coverage to " << std::setprecision(16) << until;
+        NavState held = kf_state.GetX();
+        held.pos_ += held.vel_ * gap;
+        held.timestamp_ = until;
 
-    for (auto it_imu = v_imu.begin(); it_imu < (v_imu.end() - 1); it_imu++) {
-        auto &&head = *(it_imu);
-        auto &&tail = *(it_imu + 1);
+        // First-order covariance for an interval without inertial input.
+        // Use continuous white acceleration and angular-rate uncertainty
+        // rather than adding a measurement or forcing a gravity direction.
+        auto cov = kf_state.GetP();
+        cov.middleRows<3>(0) += gap * cov.middleRows<3>(12);
+        cov.middleCols<3>(0) += gap * cov.middleCols<3>(12);
+        const Mat3d R = held.rot_.matrix();
+        const Mat3d qa = R * cov_acc_.asDiagonal() * R.transpose();
+        cov.block<3, 3>(0, 0) += qa * (gap * gap * gap / 3.0);
+        cov.block<3, 3>(0, 12) += qa * (gap * gap * 0.5);
+        cov.block<3, 3>(12, 0) += qa * (gap * gap * 0.5);
+        cov.block<3, 3>(12, 12) += qa * gap;
+        cov.block<3, 3>(3, 3).diagonal() += cov_gyr_ * gap;
+        kf_state.ChangeX(held);
+        kf_state.ChangeP(cov);
+        acc_s_last_.setZero();
+        angvel_last_.setZero();
+        imu_pose_.emplace_back(until - pcl_beg_time, acc_s_last_, angvel_last_, held.vel_, held.pos_, R);
+    };
 
-        if (tail->timestamp < last_lidar_end_time_) {
-            continue;
-        }
+    bool ended_with_gap = false;
+    for (auto head = v_imu.begin(); head + 1 != v_imu.end(); ++head) {
+        const auto tail = head + 1;
+        if (tail->timestamp <= last_lidar_end_time_ || tail->timestamp <= head->timestamp) continue;
 
         angvel_avr = .5 * (head->angular_velocity + tail->angular_velocity);
         acc_avr = .5 * (head->linear_acceleration + tail->linear_acceleration);
 
-        acc_avr = acc_avr * G_m_s2 / mean_acc_.norm();  // - state_inout.ba;
+        // A stationary sample must cancel the gravity vector in the state.
+        acc_avr = acc_avr * S2::length_ / mean_acc_.norm();  // - state_inout.ba;
 
         if (head->timestamp < last_lidar_end_time_) {
             dt = tail->timestamp - last_lidar_end_time_;
@@ -224,10 +259,12 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
         acc = acc_avr;
         gyro = angvel_avr;
 
-        if (dt > 0.1) {
-            LOG(ERROR) << "get abnormal dt: " << dt;
-            kf_state.SetTime((*it_imu)->timestamp);
-            break;
+        ended_with_gap = dt > 0.1;
+        if (ended_with_gap) {
+            coast(dt, tail->timestamp);
+            gyro = tail->angular_velocity;
+            acc = tail->linear_acceleration * (S2::length_ / mean_acc_.norm());
+            continue;
         }
 
         Q_.block<3, 3>(0, 0).diagonal() = cov_gyr_;
@@ -259,12 +296,25 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
     }
 
     /*** calculated the pos and attitude prediction at the frame-end ***/
-    double note = pcl_end_time > imu_end_time ? 1.0 : -1.0;
-    dt = note * (pcl_end_time - imu_end_time);
-    kf_state.Predict(dt, Q_, gyro, acc);
+    dt = pcl_end_time - imu_end_time;
+    if (dt > 0.1) {
+        coast(dt, pcl_end_time);
+    } else {
+        kf_state.Predict(dt, Q_, gyro, acc);
+        if (ended_with_gap && dt > 0.0) {
+            // The last actual sample resumes motion after the gap. Give
+            // its short tail a knot of its own, distinct from the coast.
+            const auto &end = kf_state.GetX();
+            angvel_last_ = gyro - end.bg_;
+            acc_s_last_ = imu_pose_.back().rot * (acc - end.ba_) + end.grav_.vec_;
+            if (kf_state.ConstantVelocity()) acc_s_last_.setZero();
+            imu_pose_.emplace_back(pcl_end_time - pcl_beg_time, acc_s_last_, angvel_last_,
+                                   end.vel_, end.pos_, end.rot_.matrix());
+        }
+    }
 
     imu_state = kf_state.GetX();
-    last_imu_ = meas.imu_.back();
+    last_imu_ = v_imu.back();
     last_lidar_end_time_ = pcl_end_time;
 
     /*** sort point clouds by offset time ***/
@@ -287,14 +337,15 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
         acc_imu = (tail->acc);
         angvel_avr = (tail->gyr);
 
-        for (; it_pcl->timestamp / double(1000) > head->offset_time; it_pcl--) {
+        for (; it_pcl->timestamp / double(1000) >= head->offset_time; it_pcl--) {
             dt = it_pcl->timestamp / double(1000) - head->offset_time;
 
             /* Transform to the 'end' frame, using only the rotation
              * Note: Compensation direction is INVERSE of Frame's moving direction
              * So if we want to compensate a point at timestamp-i to the frame-e
              * p_compensate = R_imu_e ^ T * (R_i * P_i + T_ei) where T_ei is represented in global frame */
-            Mat3d R_i(R_imu * math::exp(angvel_avr, dt).matrix());
+            // Match NavState::oplus. The local quaternion helper expects a half angle.
+            Mat3d R_i(R_imu * SO3::exp(angvel_avr * dt).matrix());
 
             Vec3d P_i(it_pcl->x, it_pcl->y, it_pcl->z);
             Vec3d T_ei(pos_imu + vel_imu * dt + 0.5 * acc_imu * dt * dt - imu_state.pos_);
@@ -308,9 +359,9 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
             it_pcl->y = p_compensate(1);
             it_pcl->z = p_compensate(2);
 
-            if (it_pcl == pcl_out->points.begin()) {
-                break;
-            }
+            // Stop the outer walk too. Several earlier IMU knots can
+            // precede the first point in this scan.
+            if (it_pcl == pcl_out->points.begin()) return;
         }
     }
 }
@@ -326,11 +377,12 @@ inline void ImuProcess::Process(const MeasureGroup &meas, ESKF &kf_state, CloudP
 
         imu_need_init_ = true;
 
-        last_imu_ = meas.imu_.back();
+        last_imu_ = *meas.imu_.back();
+        last_lidar_end_time_ = last_imu_.timestamp;
 
         auto imu_state = kf_state.GetX();
         if (init_iter_num_ > max_init_count_) {
-            cov_acc_ *= pow(G_m_s2 / mean_acc_.norm(), 2);
+            cov_acc_ *= pow(S2::length_ / mean_acc_.norm(), 2);
             imu_need_init_ = false;
 
             cov_acc_ = cov_acc_scale_;

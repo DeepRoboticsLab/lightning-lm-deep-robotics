@@ -223,6 +223,8 @@ MeasureGroup SlamRecorder::Decode(const msg::SlamInput& input) {
     group.scan_.reset(new PointCloudType);
     group.scan_->resize(input.point_time_ms.size());
     for (size_t i = 0; i < group.scan_->size(); ++i) {
+        if (!std::isfinite(input.point_time_ms[i]))
+            throw std::runtime_error("invalid recorded SLAM point timestamp");
         auto& p = group.scan_->points[i];
         p.x = input.xyzi[4*i]; p.y = input.xyzi[4*i+1]; p.z = input.xyzi[4*i+2];
         p.intensity = input.xyzi[4*i+3]; p.timestamp = input.point_time_ms[i];

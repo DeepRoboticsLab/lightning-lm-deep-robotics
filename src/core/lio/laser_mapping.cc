@@ -1,5 +1,7 @@
 #include <pcl/common/transforms.h>
 #include <yaml-cpp/yaml.h>
+#include <algorithm>
+#include <cmath>
 #include <fstream>
 
 #include "common/options.h"
@@ -12,6 +14,40 @@
 #include "utils/pointcloud_utils.h"
 
 namespace lightning {
+namespace {
+
+// RoboSense stores absolute firing times. Some drivers stamp the header
+// after the last firing, and interleaved returns need not be time-ordered.
+// Keep the original header as the queue key, and keep t_begin + offset
+// invariant. Serialized SLAM inputs require t_begin <= t_end.
+enum class WindowStatus { kUnavailable, kInvalid, kReady };
+WindowStatus NativeScanWindow(MeasureGroup& input, double& end, double& span) {
+    auto& pts = input.scan_->points;
+    if (pts.empty()) return WindowStatus::kUnavailable;
+    double first = pts.front().timestamp;
+    double last = first;
+    for (const auto& p : pts) {
+        if (!std::isfinite(p.timestamp)) return WindowStatus::kInvalid;
+        first = std::min(first, p.timestamp);
+        last = std::max(last, p.timestamp);
+    }
+    if (last == first) return WindowStatus::kUnavailable;
+    const double header = input.lidar_begin_time_;
+    const double latest = header + last * 1e-3;
+    const double earliest = header + first * 1e-3;
+    if (!std::isfinite(latest) || !std::isfinite(earliest) || earliest < 0 || latest <= earliest)
+        return WindowStatus::kInvalid;
+    if (first < 0) {
+        input.lidar_begin_time_ = earliest;
+        const double delta_ms = (header - earliest) * 1e3;
+        for (auto& p : pts) p.timestamp += delta_ms;
+    }
+    end = latest;
+    span = (last - first) * 1e-3;
+    return WindowStatus::kReady;
+}
+
+}  // namespace
 
 NavState LaserMapping::GetIMUState() const {
     if (p_imu_->IsIMUInited() && !flg_first_scan_) {
@@ -199,11 +235,18 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
     // Snapshot before ImuProcess sorts and deskews the shared cloud in place.
     if (input_callback_) input_callback_(measures_);
 
+    // ImuProcess leaves its output untouched on an empty group. Never map
+    // the previous scan a second time under the next timestamp.
+    if (measures_.imu_.empty() || measures_.imu_.back()->timestamp > lidar_end_time_) {
+        LOG(WARNING) << "Skipping scan without a valid IMU group at " << std::setprecision(16) << lidar_end_time_;
+        return false;
+    }
+
     /// IMU process, kf prediction, undistortion
     const bool imu_was_initialized = p_imu_->IsIMUInited();
     p_imu_->Process(measures_, kf_, scan_undistort_);
 
-    if (scan_undistort_->empty() || (scan_undistort_ == nullptr)) {
+    if (!scan_undistort_ || scan_undistort_->empty()) {
         if (imu_was_initialized) LOG(WARNING) << "No point, skip this scan!";
         else LOG(INFO) << "Initializing IMU; waiting for the first deskewed scan";
         return false;
@@ -393,6 +436,10 @@ void LaserMapping::ProcessPointCloud2(const sensor_msgs::msg::PointCloud2::Share
 
             CloudPtr cloud(new PointCloudType());
             preprocess_->Process(msg, cloud);
+            if (preprocess_->GetLidarType() == LidarType::ROBOSENSE && cloud->empty()) {
+                LOG(WARNING) << "Discarding RoboSense scan without usable returns";
+                return;
+            }
 
             lidar_buffer_.push_back(cloud);
             time_buffer_.push_back(timestamp);
@@ -432,6 +479,14 @@ void LaserMapping::ProcessPointCloud2(CloudPtr cloud) {
             scan_count_++;
 
             double timestamp = math::ToSec(cloud->header.stamp);
+            if (preprocess_->GetLidarType() == LidarType::ROBOSENSE &&
+                (cloud->empty() || std::any_of(cloud->points.begin(), cloud->points.end(),
+                    [timestamp](const PointType& point) {
+                        return !std::isfinite(point.timestamp) || timestamp + point.timestamp * 1e-3 < 0.0;
+                    }))) {
+                LOG(WARNING) << "Discarding preprocessed scan with unusable timing";
+                return;
+            }
             if (timestamp < last_timestamp_lidar_) {
                 // Match the raw PointCloud2 path: retaining an older scan can
                 // integrate backwards and separate clouds from their time queue.
@@ -463,7 +518,20 @@ bool LaserMapping::SyncPackages() {
         measures_.scan_ = lidar_buffer_.front();
         measures_.lidar_begin_time_ = time_buffer_.front();
 
-        if (measures_.scan_->points.size() <= 1) {
+        double span = 0.0;
+        const auto status = preprocess_->GetLidarType() == LidarType::ROBOSENSE
+                                ? NativeScanWindow(measures_, lidar_end_time_, span)
+                                : WindowStatus::kUnavailable;
+        if (status == WindowStatus::kInvalid) {
+            LOG(WARNING) << "Discarding cloud with invalid firing times";
+            lidar_buffer_.pop_front();
+            time_buffer_.pop_front();
+            return false;
+        }
+        if (status == WindowStatus::kReady) {
+            ++scan_num_;
+            lidar_mean_scantime_ += (span - lidar_mean_scantime_) / scan_num_;
+        } else if (measures_.scan_->points.size() <= 1) {
             LOG(WARNING) << "Too few input point cloud!";
             lidar_end_time_ = measures_.lidar_begin_time_ + lidar_mean_scantime_;
         } else if (measures_.scan_->points.back().timestamp / double(1000) < 0.5 * lidar_mean_scantime_) {
@@ -486,16 +554,9 @@ bool LaserMapping::SyncPackages() {
     }
 
     /*** push imu_ data, and pop from imu_ buffer ***/
-    double imu_time = imu_buffer_.front()->timestamp;
     measures_.imu_.clear();
-    while ((!imu_buffer_.empty()) && (imu_time < lidar_end_time_)) {
-        imu_time = imu_buffer_.front()->timestamp;
-        if (imu_time > lidar_end_time_) {
-            break;
-        }
-
+    while (!imu_buffer_.empty() && imu_buffer_.front()->timestamp <= lidar_end_time_) {
         measures_.imu_.push_back(imu_buffer_.front());
-
         imu_buffer_.pop_front();
     }
 
@@ -530,6 +591,10 @@ void LaserMapping::MapIncremental() {
         PointType &point_world = scan_down_world_->points[i];
         if (!nearest_points_[i].empty() && flg_EKF_inited_) {
             const PointVector &points_near = nearest_points_[i];
+            // Repeated observations of one return must not displace the
+            // neighbouring rays needed to estimate a local surface.
+            const double spacing = 0.1 * filter_size_map_min_;
+            if (math::distance2(points_near.front(), point_world) < spacing * spacing) return;
 
             Eigen::Vector3f center =
                 ((point_world.getVector3fMap() / filter_size_map_min_).array().floor() + 0.5) * filter_size_map_min_;
