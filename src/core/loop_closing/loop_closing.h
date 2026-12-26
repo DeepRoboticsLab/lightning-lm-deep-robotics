@@ -36,10 +36,10 @@ class LoopClosing {
         double motion_trans_noise_ = 0.1;               // 位移权重
         double motion_rot_noise_ = 3.0 * M_PI / 180.0;  // 旋转权重
 
-        double loop_trans_noise_ = 0.2;               // 位移权重
-        double loop_rot_noise_ = 3.0 * M_PI / 180.0;  // 旋转权重
+        double loop_trans_noise_ = 0.1;               // 位移权重
+        double loop_rot_noise_ = 2.0 * M_PI / 180.0;  // 旋转权重
 
-        double rk_loop_th_ = 5.2 / 5;  // 回环的RK阈值
+        double rk_loop_th_ = 3.55;  // 回环的RK阈值 (delta^2 ≈ 12.6, 对应6-DoF SE3的95%卡方分位)
 
         bool with_height_ = true;
         bool optimize_on_every_keyframe_ = true;
