@@ -33,11 +33,13 @@ class LoopClosing {
         double ndt_score_th_ = 0.6;  // ndt位姿分值
 
         /// 图优化权重
-        double motion_trans_noise_ = 0.1;               // 位移权重
-        double motion_rot_noise_ = 3.0 * M_PI / 180.0;  // 旋转权重
+        double motion_trans_noise_ = 0.15;                  // 水平位移权重 (xy)
+        double motion_z_noise_ = 0.20;                      // 垂直位移权重 (z，平滑吸收长闭环高程漂移)
+        double motion_rot_noise_ = 0.50 * M_PI / 180.0;     // 横滚/俯仰权重 (roll/pitch)
+        double motion_yaw_noise_ = 0.42 * M_PI / 180.0;     // 偏航权重 (yaw，兼顾直角刚性与回环误差均匀分摊)
 
-        double loop_trans_noise_ = 0.2;               // 位移权重
-        double loop_rot_noise_ = 3.0 * M_PI / 180.0;  // 旋转权重
+        double loop_trans_noise_ = 0.025;                   // 位移权重 (高置信3D重叠回环厘米级锚定)
+        double loop_rot_noise_ = 0.25 * M_PI / 180.0;       // 旋转权重
 
         double rk_loop_th_ = 5.2 / 5;  // 回环的RK阈值
 
@@ -54,6 +56,12 @@ class LoopClosing {
     /// 向回环中添加一个关键帧
     void AddKF(Keyframe::Ptr kf);
     void WaitUntilIdle() { kf_thread_.WaitUntilIdle(); }
+    /// Finalize pending loop detection/optimization before saving the map.
+    void Flush();
+
+    /// Optional callback returning current frontend sensor queue backlog count.
+    using BacklogCallback = std::function<size_t()>;
+    void SetBacklogCallback(BacklogCallback cb) { backlog_cb_ = std::move(cb); }
 
     /// 如果检测到新地回环并发生了优化，则调用回调
     using LoopClosedCallback = std::function<void()>;
@@ -62,7 +70,7 @@ class LoopClosing {
    protected:
     void HandleKF(Keyframe::Ptr kf);
 
-    void DetectLoopCandidates();
+    void DetectLoopCandidates(bool ignore_cooldown = false);
 
     /// 计算回环候选位姿
     void ComputeLoopCandidates();
@@ -71,13 +79,14 @@ class LoopClosing {
     void ComputeForCandidate(LoopCandidate& c);
 
     /// 优化位姿
-    void PoseOptimization();
+    void PoseOptimization(bool add_vertex = true, bool force_optimize = false);
 
     Options options_;
 
     Keyframe::Ptr last_kf_ = nullptr;
     Keyframe::Ptr last_loop_kf_ = nullptr;
     Keyframe::Ptr last_attempt_kf_ = nullptr;
+    Keyframe::Ptr last_origin_loop_kf_ = nullptr;
     Keyframe::Ptr cur_kf_ = nullptr;
     std::vector<Keyframe::Ptr> all_keyframes_;
     std::vector<LoopCandidate> candidates_;
@@ -93,6 +102,8 @@ class LoopClosing {
     std::vector<std::shared_ptr<miao::EdgeSE3>> edge_loops_;
 
     LoopClosedCallback loop_cb_;
+    BacklogCallback backlog_cb_;
+    bool has_pending_opt_ = false;
 };
 
 }  // namespace lightning
