@@ -18,8 +18,8 @@ class IMUFilter {
     struct Config {
         int median_window_size = 5;    // 中值滤波窗口大小
         int moving_avg_window = 3;     // 移动平均窗口
-        double rate_limit = 3.0;       // 角速度变化率限制 (rad/s²)
-        double spike_threshold = 3.0;  // 毛刺检测阈值 (标准差倍数)
+        double rate_limit = 50.0;      // 物理角加速度毛刺上限 (rad/s², 避免截断真实转弯与步态冲击)
+        double spike_threshold = 4.0;  // 毛刺检测阈值 (标准差倍数)
         bool enable_adaptive = true;   // 启用自适应滤波
     } config_;
 
@@ -88,15 +88,15 @@ class IMUFilter {
     double processAxis(double raw_value, std::deque<double> &history, int axis_idx) {
         double filtered = raw_value;
 
-        // 1. 毛刺检测与替换
-        if (history.size() >= config_.median_window_size && sample_count_ > 100) {
+        // 1. 毛刺检测与替换（仅替换真正异常毛刺，并将修正值写回历史队尾供后续滤波使用）
+        if (history.size() >= static_cast<size_t>(config_.median_window_size) && sample_count_ > 100) {
             filtered = detectAndRemoveSpike(raw_value, history, axis_idx);
+            if (!history.empty()) {
+                history.back() = filtered;
+            }
         }
 
-        // 2. 中值滤波
-        filtered = medianFilter(filtered, history);
-
-        // 3. 移动平均平滑
+        // 2. 轻量移动平均平滑（保留真实角速度相位，避免过度滞后）
         filtered = movingAverage(filtered, history);
 
         return filtered;

@@ -254,7 +254,8 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
     flg_EKF_inited_ = (measures_.lidar_begin_time_ - first_lidar_time_) >= fasterlio::INIT_TIME;
 
     /// downsample
-    scan_down_body_ = VoxelGrid(scan_undistort_, voxel_scan_.getLeafSize()[0]);
+    const float base_leaf = voxel_scan_.getLeafSize()[0];
+    scan_down_body_ = VoxelGrid(scan_undistort_, base_leaf);
 
     int cur_pts = scan_down_body_->size();
     if (cur_pts < 5) {
@@ -262,10 +263,13 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
         return false;
     }
 
-    if (cur_pts < (scan_undistort_->size() * 0.1)) {
-        /// 降采样太狠了,有效点数不够，用
-
-        scan_down_body_ = VoxelGrid(scan_undistort_, 0.1f);
+    // Only refine voxelization when the downsampled scan is genuinely sparse;
+    // unbounded 0.1 m fallback on dense outdoor scans causes >5x per-scan CPU spikes
+    // and single-core sensor input queue overflow.
+    constexpr int kSparseScanPtThreshold = 400;
+    if (cur_pts < kSparseScanPtThreshold && cur_pts < static_cast<int>(scan_undistort_->size() * 0.1)) {
+        const float refined_leaf = std::max(0.25f, base_leaf * 0.5f);
+        scan_down_body_ = VoxelGrid(scan_undistort_, refined_leaf);
         cur_pts = scan_down_body_->size();
     }
 
@@ -383,7 +387,22 @@ void LaserMapping::ProcessPointCloud2(const sensor_msgs::msg::PointCloud2::Share
         [&, this]() {
             scan_count_++;
             double timestamp = ToSec(msg->header.stamp);
+            CloudPtr cloud(new PointCloudType());
+
             if (timestamp < last_timestamp_lidar_) {
+                if (preprocess_->GetLidarType() == LidarType::ROBOSENSE) {
+                    double recovered_ts = timestamp;
+                    preprocess_->Process(msg, cloud, &recovered_ts, last_timestamp_lidar_);
+                    if (!cloud->empty() && recovered_ts > last_timestamp_lidar_) {
+                        LOG(WARNING) << "Recovered RoboSense header loop-back scan (header_dt="
+                                     << (timestamp - last_timestamp_lidar_) << "s -> recovered_dt="
+                                     << (recovered_ts - last_timestamp_lidar_) << "s, pts=" << cloud->size() << ")";
+                        lidar_buffer_.push_back(cloud);
+                        time_buffer_.push_back(recovered_ts);
+                        last_timestamp_lidar_ = recovered_ts;
+                        return;
+                    }
+                }
                 LOG(ERROR) << "lidar loop back, dt: " << timestamp - last_timestamp_lidar_;
                 return;
             }
@@ -391,7 +410,6 @@ void LaserMapping::ProcessPointCloud2(const sensor_msgs::msg::PointCloud2::Share
             LOG(INFO) << "get cloud at " << std::setprecision(14) << timestamp
                       << ", latest imu: " << last_timestamp_imu_;
 
-            CloudPtr cloud(new PointCloudType());
             preprocess_->Process(msg, cloud);
 
             lidar_buffer_.push_back(cloud);
@@ -466,13 +484,23 @@ bool LaserMapping::SyncPackages() {
         if (measures_.scan_->points.size() <= 1) {
             LOG(WARNING) << "Too few input point cloud!";
             lidar_end_time_ = measures_.lidar_begin_time_ + lidar_mean_scantime_;
-        } else if (measures_.scan_->points.back().timestamp / double(1000) < 0.5 * lidar_mean_scantime_) {
-            lidar_end_time_ = measures_.lidar_begin_time_ + lidar_mean_scantime_;
         } else {
-            scan_num_++;
-            lidar_end_time_ = measures_.lidar_begin_time_ + measures_.scan_->points.back().timestamp / double(1000);
-            lidar_mean_scantime_ +=
-                (measures_.scan_->points.back().timestamp / double(1000) - lidar_mean_scantime_) / scan_num_;
+            // Find true maximum point timestamp across the scan rather than assuming
+            // points.back() is latest (concatenated dual-LiDAR M20 clouds are unsorted prior to deskew).
+            double max_offset_s = 0.0;
+            for (const auto &pt : measures_.scan_->points) {
+                const double off_s = pt.timestamp / 1000.0;
+                if (std::isfinite(off_s) && off_s > max_offset_s && off_s < 0.5) {
+                    max_offset_s = off_s;
+                }
+            }
+            if (max_offset_s < 0.5 * lidar_mean_scantime_) {
+                lidar_end_time_ = measures_.lidar_begin_time_ + lidar_mean_scantime_;
+            } else {
+                scan_num_++;
+                lidar_end_time_ = measures_.lidar_begin_time_ + max_offset_s;
+                lidar_mean_scantime_ += (max_offset_s - lidar_mean_scantime_) / scan_num_;
+            }
         }
 
         lo::lidar_time_interval = lidar_mean_scantime_;

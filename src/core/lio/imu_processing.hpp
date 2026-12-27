@@ -196,9 +196,11 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
     Vec3d gyro = Vec3d::Zero();
 
     if (use_imu_filter_) {
-        for (auto &imu : v_imu) {
-            auto imu_f = filter_.Filter(*imu);
-            *imu = imu_f;
+        // v_imu[0] is last_imu_ carried over from the previous scan and was already filtered;
+        // only filter newly arrived samples into copies to avoid double-filtering & mutating shared IMUs.
+        for (size_t i = 1; i < v_imu.size(); ++i) {
+            auto filtered_imu = std::make_shared<lightning::IMU>(filter_.Filter(*v_imu[i]));
+            v_imu[i] = filtered_imu;
         }
     }
 
@@ -225,9 +227,21 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
         gyro = angvel_avr;
 
         if (dt > 0.1) {
-            LOG(ERROR) << "get abnormal dt: " << dt;
-            kf_state.SetTime((*it_imu)->timestamp);
-            break;
+            LOG(WARNING) << "IMU gap detected (dt=" << dt
+                         << "s); skipping gap integration and resuming from post-gap IMU stream";
+            kf_state.SetTime(tail->timestamp);
+            // Reset stale deskew anchor at the post-gap sample instead of aborting the whole scan.
+            imu_state = kf_state.GetX();
+            if (dt > 0.5) {
+                imu_state.vel_.setZero();
+                kf_state.ChangeX(imu_state);
+            }
+            angvel_last_ = tail->angular_velocity - imu_state.bg_;
+            acc_s_last_.setZero();
+            imu_pose_.clear();
+            imu_pose_.emplace_back(std::max(0.0, tail->timestamp - pcl_beg_time), acc_s_last_, angvel_last_,
+                                   imu_state.vel_, imu_state.pos_, imu_state.rot_.matrix());
+            continue;
         }
 
         Q_.block<3, 3>(0, 0).diagonal() = cov_gyr_;
@@ -261,10 +275,12 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
     /*** calculated the pos and attitude prediction at the frame-end ***/
     double note = pcl_end_time > imu_end_time ? 1.0 : -1.0;
     dt = note * (pcl_end_time - imu_end_time);
-    kf_state.Predict(dt, Q_, gyro, acc);
+    if (dt > 1e-9 && dt <= 0.1 && acc.norm() > 1e-3) {
+        kf_state.Predict(dt, Q_, gyro, acc);
+    }
 
     imu_state = kf_state.GetX();
-    last_imu_ = meas.imu_.back();
+    last_imu_ = v_imu.back();
     last_lidar_end_time_ = pcl_end_time;
 
     /*** sort point clouds by offset time ***/
@@ -294,7 +310,9 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
              * Note: Compensation direction is INVERSE of Frame's moving direction
              * So if we want to compensate a point at timestamp-i to the frame-e
              * p_compensate = R_imu_e ^ T * (R_i * P_i + T_ei) where T_ei is represented in global frame */
-            Mat3d R_i(R_imu * math::exp(angvel_avr, dt).matrix());
+            // Use exact Sophus SO3::exp(omega * dt) instead of math::exp(omega, dt)
+            // (math::exp omits the 1/2 quaternion half-angle factor, causing 2x deskew over-rotation).
+            Mat3d R_i(R_imu * SO3::exp(angvel_avr * dt).matrix());
 
             Vec3d P_i(it_pcl->x, it_pcl->y, it_pcl->z);
             Vec3d T_ei(pos_imu + vel_imu * dt + 0.5 * acc_imu * dt * dt - imu_state.pos_);
@@ -317,6 +335,9 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
 
 inline void ImuProcess::Process(const MeasureGroup &meas, ESKF &kf_state, CloudPtr &scan) {
     if (meas.imu_.empty()) {
+        if (scan) {
+            scan->clear();
+        }
         return;
     }
 
