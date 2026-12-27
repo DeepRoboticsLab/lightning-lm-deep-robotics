@@ -29,7 +29,8 @@ class PointCloudPreprocess {
     ~PointCloudPreprocess() = default;
 
     /// processors
-    void Process(const sensor_msgs::msg::PointCloud2 ::SharedPtr &msg, PointCloudType::Ptr &pcl_out);
+    void Process(const sensor_msgs::msg::PointCloud2 ::SharedPtr &msg, PointCloudType::Ptr &pcl_out,
+                 double *effective_head_time = nullptr, double min_valid_time = -1.0);
 
     void Process(const livox_ros_driver2::msg::CustomMsg::SharedPtr &cloud, PointCloudType::Ptr &pcl_out);
 
@@ -44,7 +45,8 @@ class PointCloudPreprocess {
     void SetLidarType(LidarType lt) { lidar_type_ = lt; }
 
    private:
-    void RoboSenseHandler(const sensor_msgs::msg::PointCloud2 ::SharedPtr &msg);
+    void RoboSenseHandler(const sensor_msgs::msg::PointCloud2 ::SharedPtr &msg,
+                          double *effective_head_time = nullptr, double min_valid_time = -1.0);
     void VelodyneHandler(const sensor_msgs::msg::PointCloud2 ::SharedPtr &msg);
 
     PointCloudType cloud_full_, cloud_out_;

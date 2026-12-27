@@ -383,9 +383,74 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
     }
 
     // Initialize relative transform T_1_2 from propagated optimized poses (much closer to truth
-    // than raw drifted LIO poses).
+    // than raw drifted LIO poses), then run a fast 1D coarse Z-shift pre-alignment (dz in [-3,+3] m)
+    // so multi-meter vertical drift on long slopes/upper loops enters the 3D NDT basin cleanly.
     const SE3 T12_init = kf1->GetOptPose().inverse() * kf2->GetOptPose();
     Mat4f T12_cur = T12_init.matrix().cast<float>();
+
+    {
+        CloudPtr pre_tgt = VoxelGrid(submap_kf1, 0.5f);
+        CloudPtr pre_src = VoxelGrid(submap_kf2, 0.5f);
+        if (pre_tgt && pre_src && pre_tgt->size() >= 30 && pre_src->size() >= 20) {
+            CloudPtr pre_src_t(new PointCloudType);
+            pcl::transformPointCloud(*pre_src, *pre_src_t, T12_cur);
+            const OverlapStats ov0 = ComputeCloudOverlap(pre_tgt, pre_src_t, 0.6f, 0.6f);
+            double best_ratio = ov0.inlier_ratio;
+            float best_dz = 0.0f;
+
+            // Build target grid once for fast O(N) Z-shift sweep
+            const float inv_v = 1.0f / 0.6f;
+            std::unordered_map<int64_t, Vec3f> z_grid;
+            z_grid.reserve(pre_tgt->size());
+            for (const auto& pt : pre_tgt->points) {
+                if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z)) continue;
+                z_grid.emplace(PackVoxelKey(static_cast<int>(std::floor(pt.x * inv_v)),
+                                            static_cast<int>(std::floor(pt.y * inv_v)),
+                                            static_cast<int>(std::floor(pt.z * inv_v))),
+                               Vec3f(pt.x, pt.y, pt.z));
+            }
+            if (!z_grid.empty() && ov0.evaluated > 0) {
+                const float max_d2 = 0.6f * 0.6f;
+                for (int step = -12; step <= 12; ++step) {
+                    if (step == 0) continue;
+                    const float dz = step * 0.25f;
+                    size_t hits = 0;
+                    for (const auto& pt : pre_src_t->points) {
+                        if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z)) continue;
+                        const float pz = pt.z + dz;
+                        const int cx = static_cast<int>(std::floor(pt.x * inv_v));
+                        const int cy = static_cast<int>(std::floor(pt.y * inv_v));
+                        const int cz = static_cast<int>(std::floor(pz * inv_v));
+                        const Vec3f q(pt.x, pt.y, pz);
+                        bool matched = false;
+                        for (int dx = -1; dx <= 1 && !matched; ++dx) {
+                            for (int dy = -1; dy <= 1 && !matched; ++dy) {
+                                for (int dz_c = -1; dz_c <= 1; ++dz_c) {
+                                    auto it = z_grid.find(PackVoxelKey(cx + dx, cy + dy, cz + dz_c));
+                                    if (it != z_grid.end() && (q - it->second).squaredNorm() <= max_d2) {
+                                        matched = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if (matched) ++hits;
+                    }
+                    const double ratio = static_cast<double>(hits) / static_cast<double>(ov0.evaluated);
+                    if (ratio > best_ratio) {
+                        best_ratio = ratio;
+                        best_dz = dz;
+                    }
+                }
+                if (best_dz != 0.0f &&
+                    (best_ratio >= ov0.inlier_ratio + 0.05 || (ov0.inlier_ratio < 0.25 && best_ratio >= ov0.inlier_ratio + 0.02))) {
+                    T12_cur(2, 3) += best_dz;
+                    LOG(INFO) << "coarse Z pre-align (" << c.idx1_ << "," << c.idx2_ << "): dz=" << best_dz
+                              << "m overlap " << ov0.inlier_ratio << " -> " << best_ratio;
+                }
+            }
+        }
+    }
 
     CloudPtr output(new PointCloudType);
     const std::vector<double> res{5.0, 2.0, 1.0, 0.5};
@@ -580,12 +645,12 @@ void LoopClosing::PoseOptimization(bool final_polish) {
         before_solve.push_back(vertex->Estimate());
     }
 
-    const int max_iters = final_polish ? 30 : 20;
+    const int max_iters = final_polish ? 40 : 25;
     optimizer_->Optimize(max_iters);
 
     /// Reject gross outlier loop edges while keeping Cauchy robust kernels active on inliers
     /// (never permanently strip robust kernels via SetRobustKernel(nullptr)).
-    const double outlier_chi2_th = 2.5 * options_.rk_loop_th_;
+    const double outlier_chi2_th = 4.0 * options_.rk_loop_th_;
     int cnt_outliers = 0;
     bool rejected = false;
     for (auto& e : edge_loops_) {

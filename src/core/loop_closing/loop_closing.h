@@ -34,14 +34,14 @@ class LoopClosing {
 
         /// 图优化权重 (calibrated to EdgeSE3 quaternion-imag 0.5*theta error convention)
         double motion_trans_noise_ = 0.06;               // XY odometry trans noise per KF (m)
-        double motion_z_noise_ = 0.04;                   // Z odometry trans noise per KF (m)
+        double motion_z_noise_ = 0.08;                   // Z odometry trans noise per KF (m; allows 3D loops to collapse Z drift)
         double motion_rot_noise_ = 0.45 * M_PI / 180.0;  // odometry rot noise per KF (rad)
 
-        double loop_trans_noise_ = 0.15;               // XY loop trans noise (m)
-        double loop_z_noise_ = 0.08;                   // Z loop trans noise (m)
-        double loop_rot_noise_ = 1.2 * M_PI / 180.0;   // loop rot noise (rad)
+        double loop_trans_noise_ = 0.12;               // XY loop trans noise (m)
+        double loop_z_noise_ = 0.04;                   // Z loop trans noise (m; 0.5 m NDT submap Z accuracy)
+        double loop_rot_noise_ = 1.0 * M_PI / 180.0;   // loop rot noise (rad)
 
-        double rk_loop_th_ = 9.0;  // 6-DOF chi2 Cauchy threshold (robust kernel kept active)
+        double rk_loop_th_ = 25.0;  // 6-DOF chi2 Cauchy threshold (99.9% chi2_6=22.46; robust kernel kept active)
 
         bool with_height_ = true;
         bool optimize_on_every_keyframe_ = true;

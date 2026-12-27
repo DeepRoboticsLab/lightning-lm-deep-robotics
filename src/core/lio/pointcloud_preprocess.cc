@@ -1,5 +1,8 @@
 #include "pointcloud_preprocess.h"
+#include <algorithm>
+#include <cmath>
 #include <execution>
+#include <limits>
 
 #include <glog/logging.h>
 
@@ -11,10 +14,11 @@ void PointCloudPreprocess::Set(LidarType lid_type, double bld, int pfilt_num) {
     point_filter_num_ = pfilt_num;
 }
 
-void PointCloudPreprocess::Process(const sensor_msgs::msg::PointCloud2 ::SharedPtr &msg, PointCloudType::Ptr &pcl_out) {
+void PointCloudPreprocess::Process(const sensor_msgs::msg::PointCloud2 ::SharedPtr &msg, PointCloudType::Ptr &pcl_out,
+                                   double *effective_head_time, double min_valid_time) {
     switch (lidar_type_) {
         case LidarType::ROBOSENSE:
-            RoboSenseHandler(msg);
+            RoboSenseHandler(msg, effective_head_time, min_valid_time);
             break;
 
         case LidarType::VELO32:
@@ -80,7 +84,8 @@ void PointCloudPreprocess::Process(const livox_ros_driver2::msg::CustomMsg::Shar
     *pcl_out = cloud_out_;
 }
 
-void PointCloudPreprocess::RoboSenseHandler(const sensor_msgs::msg::PointCloud2::SharedPtr &msg) {
+void PointCloudPreprocess::RoboSenseHandler(const sensor_msgs::msg::PointCloud2::SharedPtr &msg,
+                                            double *effective_head_time, double min_valid_time) {
     cloud_out_.clear();
     cloud_full_.clear();
 
@@ -90,6 +95,42 @@ void PointCloudPreprocess::RoboSenseHandler(const sensor_msgs::msg::PointCloud2:
     cloud_out_.reserve(plsize);
 
     double head_time = msg->header.stamp.sec + msg->header.stamp.nanosec / 1e9;
+    bool recovered_header = false;
+
+    // On dual-LiDAR M20 streams (e.g. LibraryF), ROS header.stamp can regress by 5-100 ms
+    // while per-point RoboSense timestamps remain monotonically advancing. Recover the scan
+    // anchor from finite advancing per-point timestamps instead of dropping the whole frame.
+    if (min_valid_time > 0.0 && head_time < min_valid_time) {
+        double min_pt_t = std::numeric_limits<double>::infinity();
+        double max_pt_t = -std::numeric_limits<double>::infinity();
+        for (const auto &pt : pl_orig.points) {
+            if (!std::isfinite(pt.timestamp)) {
+                continue;
+            }
+            if (pt.timestamp > min_valid_time - 2.0 && pt.timestamp < min_valid_time + 5.0) {
+                if (pt.timestamp < min_pt_t) min_pt_t = pt.timestamp;
+                if (pt.timestamp > max_pt_t) max_pt_t = pt.timestamp;
+            }
+        }
+        if (max_pt_t <= min_valid_time || !std::isfinite(max_pt_t)) {
+            if (effective_head_time) {
+                *effective_head_time = head_time;
+            }
+            return;
+        }
+        head_time = std::max(min_pt_t, min_valid_time + 1e-4);
+        if (head_time > max_pt_t) {
+            head_time = max_pt_t;
+        }
+        if (max_pt_t - head_time > 0.5) {
+            head_time = max_pt_t - 0.5;
+        }
+        recovered_header = true;
+    }
+
+    if (effective_head_time) {
+        *effective_head_time = head_time;
+    }
 
     for (int i = 0; i < pl_orig.points.size(); i++) {
         if (i % point_filter_num_ != 0) {
@@ -115,6 +156,9 @@ void PointCloudPreprocess::RoboSenseHandler(const sensor_msgs::msg::PointCloud2:
         added_pt.intensity = std::isfinite(pt.intensity) ? pt.intensity : 0.0f;
 
         double dt_ms = std::isfinite(pt.timestamp) ? (pt.timestamp - head_time) * 1e3 : 0.0;
+        if (recovered_header && dt_ms < -50.0) {
+            continue;
+        }
         if (dt_ms < -500.0 || dt_ms > 500.0) {
             dt_ms = 0.0;
         }

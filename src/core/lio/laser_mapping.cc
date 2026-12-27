@@ -387,7 +387,22 @@ void LaserMapping::ProcessPointCloud2(const sensor_msgs::msg::PointCloud2::Share
         [&, this]() {
             scan_count_++;
             double timestamp = ToSec(msg->header.stamp);
+            CloudPtr cloud(new PointCloudType());
+
             if (timestamp < last_timestamp_lidar_) {
+                if (preprocess_->GetLidarType() == LidarType::ROBOSENSE) {
+                    double recovered_ts = timestamp;
+                    preprocess_->Process(msg, cloud, &recovered_ts, last_timestamp_lidar_);
+                    if (!cloud->empty() && recovered_ts > last_timestamp_lidar_) {
+                        LOG(WARNING) << "Recovered RoboSense header loop-back scan (header_dt="
+                                     << (timestamp - last_timestamp_lidar_) << "s -> recovered_dt="
+                                     << (recovered_ts - last_timestamp_lidar_) << "s, pts=" << cloud->size() << ")";
+                        lidar_buffer_.push_back(cloud);
+                        time_buffer_.push_back(recovered_ts);
+                        last_timestamp_lidar_ = recovered_ts;
+                        return;
+                    }
+                }
                 LOG(ERROR) << "lidar loop back, dt: " << timestamp - last_timestamp_lidar_;
                 return;
             }
@@ -395,7 +410,6 @@ void LaserMapping::ProcessPointCloud2(const sensor_msgs::msg::PointCloud2::Share
             LOG(INFO) << "get cloud at " << std::setprecision(14) << timestamp
                       << ", latest imu: " << last_timestamp_imu_;
 
-            CloudPtr cloud(new PointCloudType());
             preprocess_->Process(msg, cloud);
 
             lidar_buffer_.push_back(cloud);
