@@ -542,17 +542,22 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
         return;
     }
 
-    // Geometric 3D overlap & inlier-distance verification on 0.2 m voxelized aligned clouds
+    // Geometric 3D overlap & inlier-distance verification on 0.2 m voxelized aligned clouds.
+    // Enforce stricter overlap/median-distance criteria when proposing large pose corrections
+    // (d_rot > 5 deg or d_xy > 6 m) to prevent false-positive snaps in repetitive corridors.
     CloudPtr eval_tgt = VoxelGrid(submap_kf1, 0.2f);
     CloudPtr eval_src_local = VoxelGrid(submap_kf2, 0.2f);
     CloudPtr eval_src_aligned(new PointCloudType);
     pcl::transformPointCloud(*eval_src_local, *eval_src_aligned, T12_final.matrix());
 
+    const bool large_corr = (d_rot_deg > 5.0 || d_xy > 6.0);
+    const double min_overlap = large_corr ? 0.45 : 0.35;
+    const double max_med_dist = large_corr ? 0.28 : 0.32;
     const OverlapStats ov = ComputeCloudOverlap(eval_tgt, eval_src_aligned, 0.5f, 0.5f);
-    if (ov.evaluated < 40 || ov.inlier_ratio < 0.35 || ov.median_dist > 0.32) {
+    if (ov.evaluated < 40 || ov.inlier_ratio < min_overlap || ov.median_dist > max_med_dist) {
         LOG(INFO) << "reject candidate (" << c.idx1_ << "," << c.idx2_
-                  << ") overlap gate: ratio=" << ov.inlier_ratio << " med=" << ov.median_dist
-                  << "m ndt=" << calibrated_score;
+                  << ") overlap gate (large=" << large_corr << "): ratio=" << ov.inlier_ratio
+                  << " med=" << ov.median_dist << "m ndt=" << calibrated_score;
         c.ndt_score_ = 0.0;
         return;
     }
