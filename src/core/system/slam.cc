@@ -44,6 +44,7 @@ bool SlamSystem::Init(const std::string& yaml_path) {
         LOG(INFO) << "slam with loop closing";
         LoopClosing::Options options;
         options.online_mode_ = options_.online_mode_;
+        if (options.online_mode_) options.sensor_busy_ = [this]() { return sensor_queue_.Backlogged(); };
         lc_ = std::make_shared<LoopClosing>(options);
         lc_->Init(yaml_path);
     }
@@ -105,6 +106,7 @@ bool SlamSystem::Init(const std::string& yaml_path) {
                 console::ReceivedImu();
                 IMUPtr imu = std::make_shared<IMU>();
                 imu->timestamp = ToSec(msg->header.stamp);
+                imu->ReadAttitude(*msg);
                 imu->linear_acceleration =
                     Vec3d(msg->linear_acceleration.x, msg->linear_acceleration.y, msg->linear_acceleration.z);
                 imu->angular_velocity =
@@ -284,7 +286,8 @@ void SlamSystem::ProcessIMU(const lightning::IMUPtr& imu) {
     ++imu_messages_;
     if (!options_.online_mode_) console::ReceivedImu();
     lio_->ProcessIMU(imu);
-    if (options_.online_mode_) ProcessBufferedLidar(true);
+    // A late IMU can complete the final scan even without another LiDAR callback.
+    ProcessBufferedLidar(true);
 }
 
 void SlamSystem::ProcessLidar(const sensor_msgs::msg::PointCloud2::SharedPtr& cloud) {

@@ -84,7 +84,7 @@ class LaserMapping {
     Keyframe::Ptr GetKeyframe() const { return last_kf_; }
 
     /// 获取激光的状态
-    NavState GetState() const { return state_point_; }
+    NavState GetState() const;
 
     /// 获取IMU状态
     NavState GetIMUState() const;
@@ -164,7 +164,8 @@ class LaserMapping {
     std::vector<Vec4f> plane_coef_;          // plane coeffs
 
     std::mutex mtx_buffer_;
-    std::deque<double> time_buffer_;
+    struct ScanTimes { double begin; double end = 0; };
+    std::deque<ScanTimes> time_buffer_;
 
     std::deque<PointCloudType::Ptr> lidar_buffer_;
     std::deque<lightning::IMUPtr> imu_buffer_;

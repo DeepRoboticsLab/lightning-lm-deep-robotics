@@ -5,6 +5,7 @@
 #pragma once
 
 #include <glog/logging.h>
+#include <chrono>
 #include <condition_variable>
 #include <functional>
 #include <limits>
@@ -46,8 +47,32 @@ class AsyncMessageProcess {
     /// 开始处理消息
     void Start();
 
+    bool Backlogged() {
+        UL lock(mutex_);
+        // Include age: a modest backlog of low-rate, large scans can
+        // be late even when both size limits have ample headroom.
+        const auto age = msg_buffer_.empty() ? Clock::duration::zero() : Clock::now() - msg_buffer_.front().queued;
+        if (msg_buffer_.size() >= 42 || queued_bytes_ >= 16 * 1024 * 1024 ||
+            age >= std::chrono::milliseconds(100)) {
+            delayed_ = true;
+        } else if (msg_buffer_.size() <= 16 && queued_bytes_ <= 8 * 1024 * 1024 &&
+                   age < std::chrono::milliseconds(40)) {
+            delayed_ = false;
+        }
+        return delayed_;
+    }
+
+    bool HasPending(size_t count) {
+        UL lock(mutex_);
+        return msg_buffer_.size() >= count;
+    }
+
+    // Graph vertex IDs must remain contiguous. Only a dedicated producer
+    // with a live, distinct consumer can use this blocking overload.
+    void AddOrdered(const T& msg) { Push(msg, sizeof(T), true); }
+
     /// 添加一条消息
-    void AddMessage(const T& msg, size_t bytes = sizeof(T));
+    void AddMessage(const T& msg, size_t bytes = sizeof(T)) { Push(msg, bytes, false); }
 
     /// 退出
     void Quit();
@@ -64,13 +89,20 @@ class AsyncMessageProcess {
 
    private:
     void ProcLoop();
+    void Push(const T& msg, size_t bytes, bool ordered);
 
     std::thread proc_;
     std::mutex mutex_;
     std::condition_variable cv_msg_;
     std::condition_variable cv_idle_;
     bool processing_ = false;
-    struct Entry { T message; size_t bytes; };
+    bool delayed_ = false;
+    using Clock = std::chrono::steady_clock;
+    struct Entry { T message; size_t bytes; Clock::time_point queued; };
+    size_t peak_pending_ = 0;
+    size_t peak_bytes_ = 0;
+    size_t evicted_ = 0;
+    Clock::duration peak_wait_{};
     std::deque<Entry> msg_buffer_;
     size_t queued_bytes_ = 0;
     size_t max_bytes_ = std::numeric_limits<size_t>::max();
@@ -116,6 +148,7 @@ void AsyncMessageProcess<T>::ProcLoop() {
         auto entry = std::move(msg_buffer_.front());
         msg_buffer_.pop_front();
         queued_bytes_ -= entry.bytes;
+        peak_wait_ = std::max(peak_wait_, Clock::now() - entry.queued);
         processing_ = true;
         lock.unlock();
 
@@ -127,10 +160,10 @@ void AsyncMessageProcess<T>::ProcLoop() {
 }
 
 template <typename T>
-void AsyncMessageProcess<T>::AddMessage(const T& msg, size_t bytes) {
+void AsyncMessageProcess<T>::Push(const T& msg, size_t bytes, bool ordered) {
     UL lock(mutex_);
     if (exit_flag_) return;
-    if (enable_skip_) {
+    if (!ordered && enable_skip_) {
         if (skip_cnt_ != 0) {
             skip_cnt_++;
             skip_cnt_ = skip_cnt_ % skip_num_;
@@ -142,8 +175,17 @@ void AsyncMessageProcess<T>::AddMessage(const T& msg, size_t bytes) {
     }
 
     if (bytes > max_bytes_ || max_size_ == 0) {
+        ++evicted_;
         LOG(ERROR) << name_ << " queue overflow: message exceeds queue limit";
         return;
+    }
+    if (ordered) {
+        // The consumer notifies after each completed item. Quit also wakes
+        // producers, including one waiting on a completely full queue.
+        cv_idle_.wait(lock, [this, bytes]() {
+            return exit_flag_ || (msg_buffer_.size() < max_size_ && queued_bytes_ <= max_bytes_ - bytes);
+        });
+        if (exit_flag_) return;
     }
     size_t dropped = 0;
     while (!msg_buffer_.empty() &&
@@ -154,8 +196,11 @@ void AsyncMessageProcess<T>::AddMessage(const T& msg, size_t bytes) {
     }
     if (dropped) LOG(ERROR) << name_ << " queue overflow: dropped " << dropped
                             << " oldest messages; reduce input rate or processing load";
-    msg_buffer_.push_back({msg, bytes});
+    evicted_ += dropped;
+    msg_buffer_.push_back({msg, bytes, Clock::now()});
     queued_bytes_ += bytes;
+    peak_pending_ = std::max(peak_pending_, msg_buffer_.size());
+    peak_bytes_ = std::max(peak_bytes_, queued_bytes_);
     cv_msg_.notify_one();
 }
 
@@ -166,9 +211,14 @@ void AsyncMessageProcess<T>::Quit() {
         exit_flag_ = true;
     }
     cv_msg_.notify_one();
+    cv_idle_.notify_all();
 
     if (proc_.joinable()) {
         proc_.join();
+        // Queue-only counts, excluding the executing entry and DDS buffers.
+        LOG(INFO) << name_ << " queue peaks: pending=" << peak_pending_ << " bytes=" << peak_bytes_
+                  << " wait_ms=" << std::chrono::duration<double, std::milli>(peak_wait_).count()
+                  << " dropped=" << evicted_;
     }
 }
 

@@ -19,6 +19,7 @@ struct LoopCandidate {
     uint64_t idx1_ = 0;
     uint64_t idx2_ = 0;
     SE3 Tij_;
+    Mat6d plane_metric_ = Mat6d::Zero();  // measurement-frame point-to-plane sensitivity
 
     double ndt_score_ = 0.0;
 };

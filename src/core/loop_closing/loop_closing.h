@@ -13,6 +13,7 @@
 #include "core/types/edge_se3.h"
 
 namespace lightning {
+namespace structure { class History; }
 
 /**
  * 基于grid ndt的回环检测
@@ -25,6 +26,7 @@ class LoopClosing {
         bool verbose_ = true;       // 输出调试信息
         bool online_mode_ = false;  // 切换离线-在线模式
 
+        std::function<bool()> sensor_busy_;
         int loop_kf_gap_ = 20;       // 每隔多少个关键帧检查一次
         int loop_retry_kf_gap_ = 5;  // Bounded retry after unsuccessful registration
         int min_id_interval_ = 20;   // 被检查的关键帧ID间隔
@@ -34,10 +36,10 @@ class LoopClosing {
 
         /// 图优化权重
         double motion_trans_noise_ = 0.1;               // 位移权重
-        double motion_rot_noise_ = 3.0 * M_PI / 180.0;  // 旋转权重
+        double motion_rot_noise_ = 0.25 * M_PI / 180.0;  // 旋转权重
 
         double loop_trans_noise_ = 0.2;               // 位移权重
-        double loop_rot_noise_ = 3.0 * M_PI / 180.0;  // 旋转权重
+        double loop_rot_noise_ = 2.0 * M_PI / 180.0;  // 旋转权重
 
         double rk_loop_th_ = 5.2 / 5;  // 回环的RK阈值
 
@@ -78,6 +80,7 @@ class LoopClosing {
     Keyframe::Ptr last_kf_ = nullptr;
     Keyframe::Ptr last_loop_kf_ = nullptr;
     Keyframe::Ptr last_attempt_kf_ = nullptr;
+    bool revisit_pending_ = false;
     Keyframe::Ptr cur_kf_ = nullptr;
     std::vector<Keyframe::Ptr> all_keyframes_;
     std::vector<LoopCandidate> candidates_;
@@ -86,6 +89,7 @@ class LoopClosing {
 
     std::shared_ptr<miao::Optimizer> optimizer_ = nullptr;
 
+    std::shared_ptr<structure::History> structure_;
     Mat6d info_motion_ = Mat6d::Identity();  // 关键帧间的运动信息阵
     Mat6d info_loops_ = Mat6d::Identity();   // 回环帧的信息矩阵
 

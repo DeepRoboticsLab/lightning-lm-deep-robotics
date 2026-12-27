@@ -95,6 +95,7 @@ class RosbagIO {
 
             IMUPtr imu = std::make_shared<IMU>();
             imu->timestamp = ToSec(msg->header.stamp);
+            imu->ReadAttitude(*msg);
 
             /// NOTE: 如果需要乘重力，请修改此处
             imu->linear_acceleration =
