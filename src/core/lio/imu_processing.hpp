@@ -227,9 +227,21 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
         gyro = angvel_avr;
 
         if (dt > 0.1) {
-            LOG(ERROR) << "get abnormal dt: " << dt;
-            kf_state.SetTime((*it_imu)->timestamp);
-            break;
+            LOG(WARNING) << "IMU gap detected (dt=" << dt
+                         << "s); skipping gap integration and resuming from post-gap IMU stream";
+            kf_state.SetTime(tail->timestamp);
+            // Reset stale deskew anchor at the post-gap sample instead of aborting the whole scan.
+            imu_state = kf_state.GetX();
+            if (dt > 0.5) {
+                imu_state.vel_.setZero();
+                kf_state.ChangeX(imu_state);
+            }
+            angvel_last_ = tail->angular_velocity - imu_state.bg_;
+            acc_s_last_.setZero();
+            imu_pose_.clear();
+            imu_pose_.emplace_back(std::max(0.0, tail->timestamp - pcl_beg_time), acc_s_last_, angvel_last_,
+                                   imu_state.vel_, imu_state.pos_, imu_state.rot_.matrix());
+            continue;
         }
 
         Q_.block<3, 3>(0, 0).diagonal() = cov_gyr_;
@@ -263,7 +275,9 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
     /*** calculated the pos and attitude prediction at the frame-end ***/
     double note = pcl_end_time > imu_end_time ? 1.0 : -1.0;
     dt = note * (pcl_end_time - imu_end_time);
-    kf_state.Predict(dt, Q_, gyro, acc);
+    if (dt > 1e-9 && dt <= 0.1 && acc.norm() > 1e-3) {
+        kf_state.Predict(dt, Q_, gyro, acc);
+    }
 
     imu_state = kf_state.GetX();
     last_imu_ = v_imu.back();
