@@ -303,7 +303,8 @@ void Localization::ProcessIMUMsg(IMUPtr imu) {
     ++imu_messages_;
     if (!options_.online_mode_) console::ReceivedImu();
     lio_->ProcessIMU(imu);
-    if (options_.online_mode_) ProcessBufferedLidar(true);
+    // A late IMU can complete the final scan even without another LiDAR callback.
+    ProcessBufferedLidar(true);
 
     /// 这里需要 IMU predict，否则没法process DR了
     auto dr_state = lio_->GetIMUState();

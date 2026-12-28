@@ -16,7 +16,10 @@
 #include "common/point_def.h"
 #include "core/lio/eskf.hpp"
 #include "core/lio/imu_filter.h"
-#include "core/lio/pose6d.h"
+#include "core/lio/scan_motion.h"
+#include "core/lio/gravity_transport.h"
+#include "core/lio/gap_rotation.h"
+#include "core/lio/sweep_rotation.h"
 #include "utils/timer.h"
 
 namespace lightning {
@@ -42,6 +45,54 @@ class ImuProcess {
     void SetUseIMUFilter(bool enabled) { use_imu_filter_ = enabled; }
     bool UseIMUFilter() const { return use_imu_filter_; }
 
+    void SetGravityTransport(bool active) { transport_ = active; }
+    NavState Output(const NavState& s) const { return transport_ ? gravity_.Output(s) : s; }
+
+    Vec3d TurningDisplacement() const { return displacement_; }
+    double LastBridgedGap() const { return last_bridge_; }
+
+    // A gap can end at an isolated sample, then resume across a second gap.
+    // Keep one local measurement at the most recent LiDAR correction, rather
+    // than trusting isolated gyro endpoints. Never inject an absolute heading.
+    void SaveOrientation(const NavState& corrected) {
+        if (transport_) {
+            SO3 measured;
+            const bool supported = last_imu_ && gap_rotation_.Confirmed(last_imu_->timestamp) &&
+                                   corrected.timestamp_ - last_imu_->timestamp <= .025 &&
+                                   MeasuredOrientation(corrected, measured);
+            const bool recovery = coast_end_ > 0. && corrected.timestamp_ - coast_end_ <= .6;
+            gravity_.Correct(corrected, supported ? &measured : nullptr, recovery);
+        }
+        const double dt = corrected.timestamp_ - last_fix_time_;
+        have_rate_ = last_fix_time_ > 0 && dt >= .04 && dt <= .36;
+        if (have_rate_) {
+            scan_rate_ = (last_fix_.inverse() * corrected.rot_).log() / dt;
+            have_rate_ = scan_rate_.allFinite() && scan_rate_.norm() < 5.;
+        }
+        // Keep the latest measured velocity in a body frame. Regular
+        // position increments smooth out IMU velocity noise. Across a long
+        // outage there is no observation of the terminal speed.
+        if (last_fix_time_ > 0 && dt >= .04 && dt <= .36) {
+            const SO3 mid = last_fix_ * SO3::exp(.5 * (last_fix_.inverse() * corrected.rot_).log());
+            const Vec3d v = mid.inverse() * (corrected.pos_ - last_position_) / dt;
+            if (v.allFinite() && v.norm() < 6.) body_speed_ += .28 * (v - body_speed_);
+        }
+        displacement_.setZero();
+        last_position_ = corrected.pos_;
+        last_fix_ = corrected.rot_;
+        last_fix_time_ = corrected.timestamp_;
+        anchor_time_ = MeasuredOrientation(corrected, anchor_) ? corrected.timestamp_ : -1.;
+    }
+    SO3 RotationSeed(const NavState& corrected, const NavState& prediction) const {
+        SO3 now;
+        if (anchor_time_ != corrected.timestamp_ || !MeasuredOrientation(prediction, now)) return prediction.rot_;
+        const SO3 candidate = corrected.rot_ * anchor_.inverse() * now;
+        const double diff = (prediction.rot_.inverse() * candidate).log().norm();
+        // This only initializes registration. Held-out geometry must
+        // independently improve over the original predicted pose.
+        return diff > 0.02 && diff < 1.0 ? candidate : prediction.rot_;
+    }
+
     double GetMeanAccNorm() const { return mean_acc_.norm(); }
 
     Eigen::Matrix<double, 12, 12> Q_;
@@ -62,15 +113,35 @@ class ImuProcess {
     lightning::IMUPtr last_imu_ = nullptr;
     std::deque<lightning::IMUPtr> imu_queue_;
 
-    std::vector<Pose6D> imu_pose_;
+    ScanMotion motion_;
+    GravityTransport gravity_;
+    SweepRotation sweeps_;
+    bool transport_ = false;
+    GapRotation gap_rotation_;
+    double anchor_time_ = -1.;
+    SO3 anchor_;
+    SO3 last_fix_;
+    double last_fix_time_ = -1.;
+    Vec3d last_position_ = Vec3d::Zero();
+    Vec3d displacement_ = Vec3d::Zero();
+    Vec3d body_speed_ = Vec3d::Zero();
+    Vec3d scan_rate_ = Vec3d::Zero();
+    bool have_rate_ = false;
+    bool MeasuredOrientation(const NavState& s, SO3& value) const {
+        if (use_imu_filter_ || !last_imu_ || !gap_rotation_.Recent(s.timestamp_)) return false;
+        const IMU& m = *last_imu_;
+        const double dt = s.timestamp_ - m.timestamp;
+        if (!(dt >= 0 && dt <= 0.05) || !m.attitude.coeffs().allFinite() ||
+            std::abs(m.attitude.squaredNorm() - 1) > 0.02) return false;
+        value = SO3(m.attitude.normalized()) * SO3::exp((m.angular_velocity - s.bg_) * dt);
+        return true;
+    }
+    double last_bridge_ = -1;
+    double coast_end_ = -1.;
     Mat3d R_lidar_imu_ = Mat3d ::Identity();
     Vec3d t_lidar_mu_ = Vec3d ::Zero();
     Vec3d mean_acc_ = Vec3d::Zero();
     Vec3d mean_gyr_ = Vec3d::Zero();
-    Vec3d angvel_last_ = Vec3d ::Zero();
-    Vec3d acc_s_last_ = Vec3d ::Zero();
-
-    double last_lidar_end_time_ = 0;
     int init_iter_num_ = 1;
     bool b_first_frame_ = true;
     bool imu_need_init_ = true;
@@ -97,12 +168,22 @@ inline ImuProcess::~ImuProcess() {}
 inline void ImuProcess::Reset() {
     mean_acc_ = Vec3d(0, 0, -1.0);
     mean_gyr_ = Vec3d(0, 0, 0);
-    angvel_last_.setZero();
+
 
     imu_need_init_ = true;
     init_iter_num_ = 1;
     imu_queue_.clear();
-    imu_pose_.clear();
+    motion_ = ScanMotion{};
+    gravity_ = GravityTransport{};
+    sweeps_ = SweepRotation{};
+    gap_rotation_ = {};
+    anchor_time_ = last_fix_time_ = -1.;
+    have_rate_ = false;
+    last_bridge_ = -1;
+    coast_end_ = -1.;
+    body_speed_.setZero();
+    displacement_.setZero();
+    filter_ = IMUFilter{};
     last_imu_.reset(new lightning::IMU());
     cur_pcl_un_.reset(new PointCloudType());
 }
@@ -174,149 +255,159 @@ inline void ImuProcess::IMUInit(const MeasureGroup &meas, ESKF &kf_state, int &N
 }
 
 inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, CloudPtr &pcl_out) {
-    /*** add the imu_ of the last frame-tail to the of current frame-head ***/
-    auto v_imu = meas.imu_;
-    v_imu.push_front(last_imu_);
-    const double &imu_end_time = v_imu.back()->timestamp;
-
-    const double &pcl_beg_time = meas.lidar_begin_time_;
-    const double &pcl_end_time = meas.lidar_end_time_;
-
-    /*** Initialize IMU pose ***/
-    auto imu_state = kf_state.GetX();
-    imu_pose_.clear();
-    imu_pose_.emplace_back(0.0, acc_s_last_, angvel_last_, imu_state.vel_, imu_state.pos_, imu_state.rot_.matrix());
-
-    /*** forward propagation at each imu_ point ***/
-    Vec3d angvel_avr, acc_avr, acc_imu, vel_imu, pos_imu;
-    Mat3d R_imu;
-
-    double dt = 0;
-    Vec3d acc = Vec3d::Zero();
-    Vec3d gyro = Vec3d::Zero();
-
-    if (use_imu_filter_) {
-        for (auto &imu : v_imu) {
-            auto imu_f = filter_.Filter(*imu);
-            *imu = imu_f;
-        }
-    }
-
-    for (auto it_imu = v_imu.begin(); it_imu < (v_imu.end() - 1); it_imu++) {
-        auto &&head = *(it_imu);
-        auto &&tail = *(it_imu + 1);
-
-        if (tail->timestamp < last_lidar_end_time_) {
-            continue;
-        }
-
-        angvel_avr = .5 * (head->angular_velocity + tail->angular_velocity);
-        acc_avr = .5 * (head->linear_acceleration + tail->linear_acceleration);
-
-        acc_avr = acc_avr * G_m_s2 / mean_acc_.norm();  // - state_inout.ba;
-
-        if (head->timestamp < last_lidar_end_time_) {
-            dt = tail->timestamp - last_lidar_end_time_;
-        } else {
-            dt = tail->timestamp - head->timestamp;
-        }
-
-        acc = acc_avr;
-        gyro = angvel_avr;
-
-        if (dt > 0.1) {
-            LOG(ERROR) << "get abnormal dt: " << dt;
-            kf_state.SetTime((*it_imu)->timestamp);
-            break;
-        }
-
-        Q_.block<3, 3>(0, 0).diagonal() = cov_gyr_;
-        Q_.block<3, 3>(3, 3).diagonal() = cov_acc_;
-        Q_.block<3, 3>(6, 6).diagonal() = cov_bias_gyr_;
-        Q_.block<3, 3>(9, 9).diagonal() = cov_bias_acc_;
-        kf_state.Predict(dt, Q_, gyro, acc);
-
-        // LOG(INFO) << "gyro: " << gyro.transpose() << ", dt: " << dt;
-
-        // LOG(INFO) << "acc: " << acc.transpose() << " grav: " << kf_state.GetX().grav_.vec_.norm()
-        //           << ", vel: " << kf_state.GetX().vel_.transpose() << ", dt: " << dt;
-
-        /* save the poses at each IMU measurements */
-        imu_state = kf_state.GetX();
-        angvel_last_ = angvel_avr - imu_state.bg_;
-        acc_s_last_ = imu_state.rot_ * (acc_avr - imu_state.ba_);
-        for (int i = 0; i < 3; i++) {
-            acc_s_last_[i] += imu_state.grav_[i];
-        }
-        if (kf_state.ConstantVelocity()) {
-            // Deskew with the same translational model used by prediction.
-            acc_s_last_.setZero();
-        }
-
-        double &&offs_t = tail->timestamp - pcl_beg_time;
-        imu_pose_.emplace_back(
-            Pose6D(offs_t, acc_s_last_, angvel_last_, imu_state.vel_, imu_state.pos_, imu_state.rot_.matrix()));
-    }
-
-    /*** calculated the pos and attitude prediction at the frame-end ***/
-    double note = pcl_end_time > imu_end_time ? 1.0 : -1.0;
-    dt = note * (pcl_end_time - imu_end_time);
-    kf_state.Predict(dt, Q_, gyro, acc);
-
-    imu_state = kf_state.GetX();
-    last_imu_ = meas.imu_.back();
-    last_lidar_end_time_ = pcl_end_time;
-
-    /*** sort point clouds by offset time ***/
-    pcl_out = meas.scan_;
-    std::sort(pcl_out->points.begin(), pcl_out->points.end(),
-              [](const PointType &p1, const PointType &p2) { return p1.timestamp < p2.timestamp; });
-
-    /*** undistort each lidar point (backward propagation) ***/
-    if (pcl_out->empty()) {
+    const double end = meas.lidar_end_time_;
+    double cursor = kf_state.GetX().timestamp_;
+    const double interval = end - cursor;
+    if (!std::isfinite(end) || end <= cursor || (!meas.imu_.empty() && meas.imu_.back()->timestamp > end)) {
+        LOG(WARNING) << "Reject inconsistent scan interval";
         return;
     }
-
-    auto it_pcl = pcl_out->points.end() - 1;
-    for (auto it_kp = imu_pose_.end() - 1; it_kp != imu_pose_.begin(); it_kp--) {
-        auto head = it_kp - 1;
-        auto tail = it_kp;
-        R_imu = (head->rot);
-        vel_imu = (head->vel);
-        pos_imu = (head->pos);
-        acc_imu = (tail->acc);
-        angvel_avr = (tail->gyr);
-
-        for (; it_pcl->timestamp / double(1000) > head->offset_time; it_pcl--) {
-            dt = it_pcl->timestamp / double(1000) - head->offset_time;
-
-            /* Transform to the 'end' frame, using only the rotation
-             * Note: Compensation direction is INVERSE of Frame's moving direction
-             * So if we want to compensate a point at timestamp-i to the frame-e
-             * p_compensate = R_imu_e ^ T * (R_i * P_i + T_ei) where T_ei is represented in global frame */
-            Mat3d R_i(R_imu * math::exp(angvel_avr, dt).matrix());
-
-            Vec3d P_i(it_pcl->x, it_pcl->y, it_pcl->z);
-            Vec3d T_ei(pos_imu + vel_imu * dt + 0.5 * acc_imu * dt * dt - imu_state.pos_);
-            Vec3d p_compensate = imu_state.offset_R_lidar_.inverse() *
-                                 (imu_state.rot_.inverse() *
-                                      (R_i * (imu_state.offset_R_lidar_ * P_i + imu_state.offset_t_lidar_) + T_ei) -
-                                  imu_state.offset_t_lidar_);  // not accurate!
-
-            // save Undistorted points and their rotation
-            it_pcl->x = p_compensate(0);
-            it_pcl->y = p_compensate(1);
-            it_pcl->z = p_compensate(2);
-
-            if (it_pcl == pcl_out->points.begin()) {
-                break;
+    motion_.Start(cursor, kf_state.GetX().GetPose());
+    Q_.block<3, 3>(0, 0).diagonal() = cov_gyr_;
+    Q_.block<3, 3>(3, 3).diagonal() = cov_acc_;
+    Q_.block<3, 3>(6, 6).diagonal() = cov_bias_gyr_;
+    Q_.block<3, 3>(9, 9).diagonal() = cov_bias_acc_;
+    const double scale = G_m_s2 / mean_acc_.norm();
+    const bool cv = kf_state.ConstantVelocity();
+    if (transport_) sweeps_.Push(*meas.scan_, meas.lidar_begin_time_, end, kf_state.GetX());
+    bool missing_tail = false;
+    auto advance = [&](double target, const Vec3d& gyro, const Vec3d& acc, bool gap) {
+        if (target <= cursor) return;
+        // Avoid integrating a stale accelerometer over missing data. Preserve
+        // 3-D velocity, use the endpoint gyro estimate, and resume at the tail.
+        if (gap) {
+            LOG(WARNING) << "IMU gap, coasting for " << target - cursor << " s";
+            kf_state.SetConstantVelocity(true);
+        }
+        const Vec3d rate = gyro - kf_state.GetX().bg_;
+        const double dt = target - cursor;
+        if (transport_) gravity_.Advance(dt, gyro, acc, gap);
+        // In addition to the filter's constant world velocity during
+        // missing acceleration, form a body-motion hypothesis by integrating
+        // the observed turns between corrections, including intermediate
+        // bursts. This never modifies the ESKF prediction.
+        if (!cv && !use_imu_filter_ && last_fix_time_ > 0 && target - last_fix_time_ <= 8.5) {
+            const SO3 r = kf_state.GetX().rot_;
+            if (gap) {
+                for (int j = 0; j < 6; ++j) {
+                    const auto mid = r * SO3::exp(rate * (dt * (j + .5) / 6.));
+                    displacement_ += (dt / 6.) * (mid * body_speed_);
+                }
+            } else {
+                displacement_ += dt * (r * body_speed_);
             }
         }
+        // ESKF injects process noise proportional to dt squared. Preserve
+        // velocity uncertainty without one large, poorly linearized step.
+        const int steps = gap ? static_cast<int>(std::ceil(std::min(dt, 5.0) / 0.02)) : 1;
+        for (int i = 0; i < steps; ++i) kf_state.Predict(dt / steps, Q_, gyro, acc);
+        // Missing motion is more uncertain than a sequence of measured
+        // samples. Integrate white acceleration uncertainty over the
+        // whole unsupported interval, including position-velocity terms.
+        if (transport_ && missing_tail) {
+            constexpr double variance = .08;
+            constexpr double turn = .0016;
+            auto p = kf_state.GetP();
+            for (int i = 0; i < 3; ++i) {
+                p(i, i) += variance * dt * dt * dt / 3.;
+                p(i, 12 + i) += variance * dt * dt / 2.;
+                p(12 + i, i) += variance * dt * dt / 2.;
+                p(12 + i, 12 + i) += variance * dt;
+                p(3 + i, 3 + i) += turn * dt;
+            }
+            kf_state.ChangeP(p);
+        }
+        kf_state.SetTime(target);
+        kf_state.SetConstantVelocity(cv);
+        motion_.Append(target, kf_state.GetX().GetPose(), rate);
+        cursor = target;
+    };
+
+    IMU head = *last_imu_;
+    for (size_t j = 0; j < meas.imu_.size(); ++j) {
+        const auto& raw = meas.imu_[j];
+        if (raw->timestamp <= head.timestamp) continue;
+        const bool gap = raw->timestamp - head.timestamp > 0.05;
+        // A gap longer than a single admissible coasting step can also
+        // straddle missing LiDAR frames. Test the first trusted return.
+        if (raw->timestamp - head.timestamp > .16) coast_end_ = raw->timestamp;
+        if (gap && use_imu_filter_) filter_ = IMUFilter{};
+        const IMU tail = use_imu_filter_ ? filter_.Filter(*raw) : *raw;
+        Vec3d gyro = 0.5 * (head.angular_velocity + tail.angular_velocity);
+        const IMU* next = j + 1 < meas.imu_.size() ? meas.imu_[j + 1].get() : nullptr;
+        if (gap && cursor - head.timestamp > 0.05) {
+            // The intervening scans have already been tracked. A measured
+            // rotation over the ENTIRE gap cannot be integrated a second time.
+            gyro = tail.angular_velocity;
+        } else if (!cv && !use_imu_filter_ && gap_rotation_.Observe(head, tail, kf_state.GetX().bg_, gyro, next)) {
+            // The preceding scan may have ended a little past its last
+            // sample. Subtract the part already integrated at that anchor.
+            const double used = cursor - head.timestamp;
+            const double left = tail.timestamp - cursor;
+            if (used > 0 && left > 1e-6) {
+                const Vec3d bias = kf_state.GetX().bg_;
+                const SO3 full = SO3::exp((gyro - bias) * (tail.timestamp - head.timestamp));
+                const SO3 consumed = SO3::exp((head.angular_velocity - bias) * used);
+                gyro = (consumed.inverse() * full).log() / left + bias;
+            }
+            if (tail.timestamp - head.timestamp > 0.2) last_bridge_ = tail.timestamp;
+            LOG(INFO) << "Bridged IMU gap with relative rotation";
+        }
+        advance(tail.timestamp, gyro,
+                0.5 * scale * (head.linear_acceleration + tail.linear_acceleration), gap);
+        head = tail;
     }
+    last_imu_ = std::make_shared<IMU>(head);
+    const double uncovered = end - head.timestamp;
+    if (uncovered > 0.05) {
+        // A fresh, contiguous LiDAR sweep can update the local map while
+        // the IMU is silent. Use only short steps and recent measured motion.
+        // Retain the last REAL IMU sample. No fabricated IMU enters a recording.
+        if (cv || use_imu_filter_ || interval > .16 || !have_rate_ ||
+            end - last_fix_time_ > .36 || uncovered > 6.) {
+            LOG(WARNING) << "No inertial support at scan end, uncovered seconds: " << uncovered;
+            return;
+        }
+        // Where a real sample falls inside the current interval, use
+        // its fresher turn rate. Return to geometry once that sample ages.
+        const Vec3d bias = kf_state.GetX().bg_;
+        Vec3d gyro = uncovered <= .22 ? head.angular_velocity : scan_rate_ + bias;
+        if (transport_ && meas.imu_.empty() && end - cursor > 1.e-9) {
+            // A prediction without a gyro is not another angular measurement.
+            // Integrate the decaying turn rate only over the outstanding time.
+            const double time = end - cursor;
+            const double age = std::max(0., uncovered - time);
+            constexpr double tau = .12;
+            const double measured = std::clamp(.04 - age, 0., time);
+            const double first = std::max(0., age - .04);
+            const double area = measured + tau * std::exp(-first / tau) * (-std::expm1((measured - time) / tau));
+            gyro = bias + (head.angular_velocity - bias) * (area / time);
+        }
+        if (transport_ && meas.imu_.empty() && sweeps_.Estimate(kf_state.GetX(), end - cursor, gyro)) {
+            LOG(INFO) << "Supported inter-sweep rotation at " << std::setprecision(17) << end;
+        }
+        LOG(INFO) << "LiDAR coasting, uncovered seconds: " << uncovered;
+        // Do not classify a short, partially covered scan as a loss of
+        // attitude. It can still be propagated from its own real samples.
+        if (meas.imu_.empty()) coast_end_ = end;
+        missing_tail = meas.imu_.empty();
+        advance(end, gyro, Vec3d::Zero(), true);
+    } else {
+        advance(end, head.angular_velocity, scale * head.linear_acceleration, uncovered > 0.02);
+    }
+    pcl_out = meas.scan_;
+    std::sort(pcl_out->points.begin(), pcl_out->points.end(),
+              [](const PointType &a, const PointType &b) { return a.timestamp < b.timestamp; });
+    const auto& x = kf_state.GetX();
+    const auto lost = motion_.Deskew(*pcl_out, meas.lidar_begin_time_,
+                                     SE3(x.offset_R_lidar_, x.offset_t_lidar_));
+    if (lost) LOG(WARNING) << "Discarded unsupported deskew points: " << lost;
 }
 
 inline void ImuProcess::Process(const MeasureGroup &meas, ESKF &kf_state, CloudPtr &scan) {
-    if (meas.imu_.empty()) {
+    scan.reset();  // Never return a previous (possibly keyframe-owned) cloud.
+    if (!meas.scan_ || (meas.imu_.empty() && (imu_need_init_ || use_imu_filter_ || kf_state.ConstantVelocity()))) {
+        LOG(WARNING) << "Missing cloud or IMU group";
         return;
     }
 

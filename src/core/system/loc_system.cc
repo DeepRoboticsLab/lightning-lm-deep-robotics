@@ -52,6 +52,7 @@ bool LocSystem::Init(const std::string &yaml_path, const std::string &map_overri
             console::ReceivedImu();
             IMUPtr imu = std::make_shared<IMU>();
             imu->timestamp = ToSec(msg->header.stamp);
+            imu->ReadAttitude(*msg);
             imu->linear_acceleration =
                 Vec3d(msg->linear_acceleration.x, msg->linear_acceleration.y, msg->linear_acceleration.z);
             imu->angular_velocity = Vec3d(msg->angular_velocity.x, msg->angular_velocity.y, msg->angular_velocity.z);

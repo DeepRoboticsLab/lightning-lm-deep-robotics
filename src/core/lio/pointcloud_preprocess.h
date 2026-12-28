@@ -7,6 +7,7 @@
 #include <pcl/point_types.h>
 
 #include "common/measure_group.h"
+#include "core/lio/scan_motion.h"
 #include "common/point_def.h"
 #include "livox_ros_driver2/msg/custom_msg.hpp"
 
@@ -40,15 +41,16 @@ class PointCloudPreprocess {
     int &NumScans() { return num_scans_; }
     int &PointFilterNum() { return point_filter_num_; }
     float &TimeScale() { return time_scale_; }
+    Acquisition Bounds() const { return bounds_; }
     LidarType GetLidarType() const { return lidar_type_; }
     void SetLidarType(LidarType lt) { lidar_type_ = lt; }
 
    private:
-    void RoboSenseHandler(const sensor_msgs::msg::PointCloud2 ::SharedPtr &msg);
     void VelodyneHandler(const sensor_msgs::msg::PointCloud2 ::SharedPtr &msg);
 
-    PointCloudType cloud_full_, cloud_out_;
+    PointCloudType cloud_out_;
 
+    Acquisition bounds_;
     LidarType lidar_type_ = LidarType::AVIA;
     int point_filter_num_ = 1;
     int num_scans_ = 6;

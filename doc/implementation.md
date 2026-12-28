@@ -64,7 +64,7 @@ This model does not lock height or remove the need for IMU timestamps/gyro data.
 | File | `config/m20_pro.yaml` | `config/mid360.yaml` |
 | LiDAR type | 3 / RoboSense PointCloud2 | 1 / Livox CustomMsg |
 | Motion model | `inertial` | `constant_velocity` |
-| IMU filtering | true | false |
+| IMU filtering | false | false |
 | Point sampling | every 6th | every 4th |
 | Blind distance | 0.5 m | 0.1 m |
 | Scan / map voxel | 0.5 m / 0.5 m | 0.5 m / 0.5 m |
@@ -75,7 +75,7 @@ This model does not lock height or remove the need for IMU timestamps/gyro data.
 | Loop keyframe gap / minimum ID interval | 20 / 20 | 20 / 20 |
 | Closest ID threshold / loop range | 20 / 60 m | 50 / 20 m |
 | Loop NDT score threshold | 0.6 | 0.6 |
-| Optimize on every keyframe | true | false |
+| Optimize on every keyframe | false | false |
 
 Extrinsics use `p_imu = R_imu_lidar p_lidar + t_imu_lidar`. The Mid360 translation
 belongs to the reference mounting, not the product specification. Calibrate a new
@@ -95,7 +95,158 @@ localization map-matching and RViz publication limits. The launcher preserves
 existing runtime YAML and explicit `--config` sampling choices. Sensor calibration
 is unchanged apart from the documented AGX internal-IMU transform.
 
+### Gravity direction during M20 mapping
+
+A slowly varying tilt error can turn a long horizontal displacement into
+apparent elevation. During mapping with the unfiltered inertial model,
+estimate this tilt before keyframe selection. Keep the ESKF and its local
+scan map in their own frame. Use the same transported pose for odometry,
+live scans, relative keyframe motion and map assembly. Mid360's constant
+velocity path and localization keep their own original state frames.
+
+For two adjacent scan intervals of duration `a` and `b`, difference the
+two mean 3D velocities derived from the corrected positions. This difference
+is the integral of linear acceleration with a triangular weight. The
+weight rises from zero to one over `a`, then falls to zero over `b`.
+The weighted area is `(a + b) / 2`. Apply the same weight to specific force
+rotated through the observed gyro increments. Subtract the velocity
+difference and divide by the area to estimate the up direction times
+gravity. A linear ramp only requires two accumulated moments per interval.
+
+Filter the estimate in an auxiliary gyro frame using two four-second
+exponential smoothers. Compare the resulting direction to the initial
+gravity axis. The shortest rotation between the directions steers the
+tilt correction with a one-second time constant and a rate limit of
+0.06 rad/s. Rotate the full displacement increment using its midpoint
+correction. This preserves its length and allows ascent, descent and bank.
+The observer supplies no absolute heading, height or endpoint information.
+
+Restart the integration window and retain the preceding tilt estimate
+across missing or inconsistent measurements. If the corrected poses are
+30 to 500 ms apart, transfer both low-pass vectors to the new gyro frame
+without using the incomplete force measurements. Longer gaps restart the
+filters from the last tilt. A moving start, sustained
+IMU bias, weak LiDAR support or prolonged gaps can still affect the
+estimate. The ESKF covariance remains local. The observer adds no independent
+position measurement or global uncertainty estimate.
+
+Use the noise variances from the sensor preset. The unfiltered inertial
+mapping path uses measured gravity for its local support tests. The gyro
+process term scales with the square of the integration step. A measurement
+outage has different uncertainty from a sequence of measured increments.
+If fewer than 640 points survive at the configured scan resolution, keep
+nearby returns more than 0.2 m below the scanner within a 3 m radius at
+that resolution and use half the voxel width on the remaining returns.
+The two sets are disjoint. If either is empty, retain the original sample.
+
+During a LiDAR-only interval, retain at most 6,500 raw points in each of two
+successive sweeps. Compare short-sweep rotation estimates using a local
+point-to-plane fit, independent validation samples and a bounded change
+from the predicted displacement. Use a supported increment to seed the turn
+over the missing interval. It does not create a synthetic IMU measurement.
+
+For sweeps missing all IMU data, add angular and velocity uncertainty using elapsed
+time. The integrated position and velocity covariance includes their cross
+term. Repeated short prediction substeps must not erase outage uncertainty.
+
+After a gap, reconcile two relative rotations only over the same time span.
+The recovered attitude source must pass gyro consistency and freshness tests.
+Apply the correction to heading and tilt in the transported frame.
+Leave the estimator and its local reference map in their own common frame.
+
+For a partially covered sweep, retain the latest measured gyro rate
+over a short missing tail. Reserve the extra turn and uncertainty model for
+a sweep with no new IMU samples. A gap longer than 160 ms spans more
+than the allowed single coasting step. When relative attitude is available,
+the first trusted return can also be checked after such a gap.
+
+During long scan gaps the mean body velocity can lag a speed change.
+Use the higher likelihood from the integrated motion and free velocity priors. Both paths require a
+geometric fit on the pre-gap map and support from held-out points.
+
 ### Loop rejection and retries
+
+Choose up to two nearby anchors separated in keyframe ID. Search inside
+the configured horizontal radius and rank by 3D distance. After successful
+cooldown, one registration can instead use a much closer pass inside the
+latter half of the interval. Register in the historical anchor frame.
+
+Once per failed regular attempt, a fine score within 20% below the acceptance
+threshold permits a fresh look 2 keyframes later. Skip it under sensor
+pressure or insufficient motion (under 1 m and under 30 degrees). Only one
+nearby anchor is eligible, within 6 m in the horizontal plane and inside
+the configured 3D range. Keep the normal exclusion interval, score,
+independent support and graph checks. Do not carry over any transform or
+update the retry clock on failure.
+
+Use up to 13 historical clouds at stride 2 and a causal query submap
+with at most 3 scans at stride 2. Exclude history inside the recent-ID cutoff.
+A translation vote on the first coarse grid initializes NDT. Retain the
+10/5/2/1 m pyramid, with at most 18 iterations per level. Require convergence
+on the finest level and a finite score strictly above the configured threshold.
+Before invoking each NDT alignment, check for searchable target cells
+at that resolution. A sparse cloud with many returns can still yield
+no usable voxel. Reject that proposal without invoking a search.
+A bounded robust point-to-plane refinement uses only the central query scan.
+It regularizes weak directions toward the NDT pose. The normalized plane
+Jacobian supplies additional information in the measurement frame. Account
+for the half-angle scale of the quaternion-vector residual. Whiten by the
+configured uncertainty and cap the information multiplier at nine in each
+direction. A rejected refinement supplies no extra information.
+
+Reject innovations beyond 12 degrees or 26 m. Use interleaved query scans
+and separate historical scans to check elevated structure. Require spatial
+spread, at least 16 supporting returns within 0.5 m, at least 35% support,
+and no decline versus odometry. For a shift over 2 m or rotation over
+3 degrees, require at least ten percentage points of improvement. Repeated
+geometry can still have multiple plausible solutions.
+
+Before submap assembly, each NDT level and verification, the loop thread can
+yield in 5 ms steps for up to 100 ms per call when 42 messages or 16 MiB await
+sensor processing, or the oldest message has waited at least 100 ms.
+The pressure flag clears once at most 16 messages and 8 MiB remain with
+less than 40 ms of delay. It resumes the same registration without requiring a new
+keyframe. These limits bound intentional waiting. Alignment time and the size
+of retained history still depend on the scene and available CPU.
+
+Every keyframe contributes a graph vertex. Fix the first vertex to remove
+global gauge freedom. Propagate subsequent poses with relative odometry.
+Weight motion along weakly supported directions using local surface normals
+and transport uncertainty for two-step edges, including the rotational lever
+arm. Only a verified, substantial revisit activates relative bearing factors
+between independently observed dominant directions. These observations can
+correct angular drift without setting an absolute heading or a target corner
+angle. Do not use the same pair twice. If bearings would invalidate a new
+loop, disable the added factors and solve from the prior estimates.
+
+Use a wider Cauchy scale only for initialization and restore the normal
+kernel before classifying new constraints. Remove rejected edges from the
+active set, restore the pre-solve poses and solve with the remaining edges.
+Only successful registrations advance the accepted-loop cooldown. Later
+observations can change the residuals of previously accepted edges.
+
+During online mapping the graph worker accepts up to 24 pending
+keyframe references. At four pending references it omits the stale search
+but still adds that odometry vertex. If the buffer fills, the keyframe
+producer waits for space. The sensor input queue retains its separate byte
+and message limits. These limits apply to pending work. Saved keyframes
+remain available for mapping.
+
+Use relative odometry within each submap. Only the prediction between
+the two centers uses the latest optimized estimates.
+
+Assemble the graph normal equations in edge order, independent of worker
+count. Refresh active residuals from the actual vertices when classifying
+new edges. The closed-form relative-pose Jacobian uses additive world
+translations and right perturbations in each local rotation frame.
+
+After a verified revisit, test up to ten nearby scan pairs for local
+surface consistency. Require the 1 m NDT check and validate predictions
+against samples and neighboring scans excluded from fitting. Add at most
+one factor per pair, weighted by the mean surface-normal information.
+This leaves unconstrained directions free. Drop the new factors and solve
+from the previous estimates on a large displacement, rejected constraint
+or increased outlier error. Under sensor pressure skip the optional work.
 
 Miao's incremental path reuses vertex and Hessian-block allocation, but rebuilds
 the active edge list on each initialization. Changing an edge's level must affect
@@ -112,6 +263,34 @@ while allowing another attempt on approach to a revisit. Candidates still depend
 on odometry proximity and NDT alignment. A stopped robot creates no new distance
 keyframes, so waiting alone cannot force recognition.
 
+### Local surface consistency after a verified revisit
+
+The loop worker keeps the primary graph estimates separate from the
+published keyframe poses. It uses only the primary estimates and relative
+odometry to select and initialize future loop candidates. A second, local
+solve can refine the poses used for visualization and map building. It
+does not add loop edges or feed an adjusted pose to the inertial filter.
+
+Each keyframe stores up to 192 small planar patches from its own cloud.
+After a loop survives graph verification, search around the two visits
+for mutually nearest patch centers. Require compatible normals, test the
+point-to-plane fit on alternating spatial subsets in both directions,
+and require support from at least three nearby query scans and multiple
+historical scans. Include neighboring observations to constrain changes
+of viewpoint. The contact information acts only along measured directions.
+The six-degree-of-freedom solve uses relative motion, a bounded region
+around supported pairs and a fixed origin. It has no prescribed ground
+height or slope.
+
+Refresh correspondences when the primary graph moves. Limit the active
+searches, query history and number of optimized poses. Skip optional
+work when the sensor queue is congested. Reject large increments, failed
+solves and non-decreasing linearized objectives. Backtrack the update
+against the nonlinear residuals of active loop edges. The primary solution
+remains available if these checks fail. This refinement requires overlap
+and a previously verified loop. It cannot recover a missed revisit or
+guarantee that the original registration selected the right surface.
+
 ## 3. Sensor timing and synchronization
 
 Pose lookup accepts an exact first sample, including when the queue contains
@@ -126,21 +305,54 @@ available to DR consumers. Localization inserts the exact scan anchor before
 its first match, then receives subsequent predictions through IMU callbacks.
 Prediction advances from its own timestamp to the next native IMU timestamp.
 After a correction it starts at scan end, avoiding a second integration of the
-partial interval between the preceding IMU sample and scan end. This corrects
-the separate DR predictor; the scan deskewing and LiDAR correction are unchanged.
+partial interval between the preceding IMU sample and scan end. This fixes
+the independent DR predictor. Scan timing is handled as described below.
 
-`LaserMapping::SyncPackages()` buffers LiDAR and IMU independently. It computes
-the scan end from the scan header plus the last retained point's relative time
-(or the mean scan duration for sparse/short scans), waits until the latest IMU
-timestamp covers that end, and consumes IMU samples through it. Deskewing sorts
-points by relative time and propagates/interpolates motion to the scan-end frame.
-The model needs temporal alignment of the measurements, not exact ROS message
-pairing or simultaneous callback execution.
+`LaserMapping::SyncPackages()` buffers LiDAR and IMU independently. For RoboSense,
+use the minimum and maximum finite positive absolute point times in seconds
+before decimation. Read little-endian float32 XYZI and float64 timestamp by
+declared offsets with unaligned-safe copies. Skip non-finite selected returns.
+Reject empty selected clouds, spans outside (0, 0.5] s,
+start times over 0.5 s from the header and non-increasing ends. Header order
+alone is insufficient for overlapping scans. Point offsets are milliseconds
+from this minimum. Other inputs retain header timing with the last selected
+offset or mean duration fallback. Livox offset_time is in nanoseconds.
 
-M20's PointCloud2 `timestamp` is absolute seconds. The preprocessor subtracts
-the scan header and multiplies by 1000 to obtain milliseconds. Livox
-`offset_time` is divided by 1,000,000 to obtain milliseconds; the scan header is
-the time origin. `CustomMsg.timebase` is not substituted for a wrong header.
+Consume IMU through the inclusive scan end. Wait for a covering IMU sample
+or two later scans. Record each real synchronized group before deskewing,
+including a group with zero new IMU samples. The first attitude estimate
+still requires real measurements. Keep up to 512 motion samples for roughly
+half a second and move them through scan corrections with one rigid transform.
+Interpolate translation and SO(3) rotation at each point time. Discard points
+outside the available history, allowing one microsecond of rounding.
+
+Do not integrate stale acceleration across IMU intervals over 50 ms.
+Propagate the current 3D velocity. In the unfiltered inertial preset, compare
+relative orientation increments with measured gyro rotation. Qualify a source
+only after at least 16 consistent increments and some rotation. Use a qualified
+relative rotation across gaps of at most five seconds, subject to rate,
+freshness and corroboration checks. Invalid or inconsistent data invalidate
+the source. No absolute heading is imposed.
+
+If LiDAR continues alone, restrict coasting to short prediction steps and
+recent successful scan motion. With no new IMU samples, retain the last rate for 40 ms, then
+integrate a decaying rate only over the uncovered time. Its time constant
+is 120 ms. The outage limit is six seconds.
+Do not insert synthetic IMU samples in the buffer or recorded stream. When a
+gap has already been partly covered by LiDAR, integration resumes at the
+current filter time. Repeated IMU callbacks can also finish an earlier scan.
+
+After a long gap the estimator can propose an alternative scan pose. It
+uses recent body-frame motion, available angular increments, and relative
+attitude when qualified. Compare the geometric support of alternate initial
+poses against the propagated state and reserve separate observations for
+checking the fit. The selected pose only initializes the iterated filter.
+A scan with zero effective matches is logged with its acquisition time.
+Retain the propagated state and covariance for prediction, keep the last
+confirmed reference scan, and withhold map insertion and pose publication.
+A long interval without geometry can still cause loss of tracking. Neither
+endpoint measurements nor a new scan determines the path inside a gap.
+
 IMU uses `header.stamp`, angular velocity in rad/s, and acceleration in m/s².
 
 Both streams must describe the same physical time base. There is no estimated
@@ -151,8 +363,8 @@ their driver/time source. Synchronizing host arrival times or publishing `/clock
 does not correct wrong acquisition times. Playback rate changes scheduling while
 leaving stored sensor timestamps intact.
 
-Rejecting a backwards LiDAR header must preserve cloud/time queue pairing.
-Office and Library F contain 53 and 191 such headers respectively. Count received
+Rejecting a stale acquisition must preserve cloud/time queue pairing.
+Header time may decrease while the scan end still advances. Count received
 messages separately from processed scans. Online localization also retries a
 waiting LiDAR scan when IMU arrives; map matching uses the actual LIO scan-end
 timestamp rather than a substituted callback timestamp.
@@ -168,7 +380,9 @@ Future/unpaired samples and IMUs used only by the separate display predictor are
 not included. This avoids a second subscriber with a different DDS loss pattern.
 
 `SlamInput` stores float XYZ/intensity arrays, double point offsets and IMU values,
-exact scan bounds, format version and sequence ID. The ordinary SQLite/CDR bag
+exact scan bounds, format version and sequence ID. Version 2 adds four
+attitude doubles (w, x, y, z) per IMU sample, all zero if unavailable.
+Version 1 inputs decode without attitude. Old readers require version 1. The ordinary SQLite/CDR bag
 has one synchronized-group message per consumed scan. Its timestamp is scan end,
 increased by one nanosecond only when needed to preserve sequence ordering; the
 native double acquisition times inside the message remain unchanged. Debug replay
@@ -280,9 +494,13 @@ the reverse reliability pairing cannot match. See
 | Fast DDS SHM | 64 MiB per participant; max message 8 MiB; 4096 descriptors |
 | Fast DDS UDP | Requested send/receive buffers 4 MiB each; OS may limit them |
 
+The worker logs peak pending messages and bytes, peak time from enqueue
+to dequeue on a monotonic clock, and the accumulated eviction count when it
+joins. These figures exclude the current operation and DDS buffers. An IMU
+or scan rejected later by synchronization has already left this queue.
+
 Queue weight estimates include raw cloud storage and a small header allowance.
-The worker pops one item at a time; it does not retain an entire drained batch
-while new work accumulates. Overflow drops the oldest queued messages and logs
+The worker pops one item at a time and releases it before the next item. Overflow drops the oldest queued messages and logs
 `queue overflow`; shutdown drains queued work. These are explicit memory bounds,
 not guarantees against data loss or a total process cap. Loop-closure keyframes
 are retained rather than evicted as arbitrary sensor messages.

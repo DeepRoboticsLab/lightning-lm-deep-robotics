@@ -10,5 +10,6 @@ float64 lidar_end_time
 float32[] xyzi
 # One float64 per point: offset from scan begin in milliseconds.
 float64[] point_time_ms
-# Seven float64 per sample: timestamp seconds, ax, ay, az, gx, gy, gz.
+# v2 adds attitude w,x,y,z (all zero if unavailable), 11 doubles total.
+# v1 uses seven float64 per sample: timestamp seconds, ax, ay, az, gx, gy, gz.
 float64[] imu

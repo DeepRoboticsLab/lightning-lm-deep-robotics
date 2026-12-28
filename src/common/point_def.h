@@ -17,7 +17,9 @@
 struct PointXYZIT {
     PCL_ADD_POINT4D
     PCL_ADD_INTENSITY
-    double timestamp;
+    // PCL centroids have no acquisition time. Match the sparse voxel path
+    // and never export uninitialized bytes for this custom field.
+    double timestamp = 0.0;
     PointXYZIT() {}
     EIGEN_MAKE_ALIGNED_OPERATOR_NEW
 };
