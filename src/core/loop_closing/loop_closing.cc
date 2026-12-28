@@ -7,6 +7,7 @@
 #include <iomanip>
 #include "core/loop_closing/revisit.h"
 #include "core/loop_closing/surfaces.h"
+#include "core/loop_closing/surface_track.h"
 #include "core/loop_closing/relative_edge.h"
 #include "core/loop_closing/overlap.h"
 #include "core/loop_closing/plane_fit.h"
@@ -45,6 +46,7 @@ void LoopClosing::Init(const std::string yaml_path) {
     optimizer_ = miao::SetupOptimizer<6, 3>(config);
 
     structure_ = std::make_shared<structure::History>();
+    track_ = std::make_shared<structure::SurfaceTrack>();
     info_motion_.setIdentity();
     info_motion_.block<3, 3>(0, 0) =
         Mat3d::Identity() * 1.0 / (options_.motion_trans_noise_ * options_.motion_trans_noise_);
@@ -94,9 +96,14 @@ void LoopClosing::HandleKF(Keyframe::Ptr kf) {
     }
 
     cur_kf_ = kf;
-    // The producer can be ahead of the last graph correction.
-    if (!options_.optimize_on_every_keyframe_ && last_kf_) {
-        kf->SetOptPose(last_kf_->GetOptPose() * (last_kf_->GetLIOPose().inverse() * kf->GetLIOPose()));
+    // The producer and display can be ahead of the graph worker. Predict
+    // from the last primary estimate, never from a locally refined output.
+    if (last_kf_) {
+        const SE3 increment = last_kf_->GetLIOPose().inverse() * kf->GetLIOPose();
+        const SE3 seed = primary_.back() * increment;
+        primary_.push_back(seed);
+    } else {
+        primary_.push_back(kf->GetOptPose());
     }
     all_keyframes_.emplace_back(kf);
 
@@ -142,11 +149,11 @@ void LoopClosing::DetectLoopCandidates() {
         if (delta.translation().norm() < 1. && delta.so3().log().norm() < M_PI / 6) return;
         double range = options_.max_range_;
         const size_t query = cur_kf_->GetID();
-        const auto position = cur_kf_->GetOptPose().translation().eval();
+        const auto position = primary_.back().translation().eval();
         size_t closest = query;
         for (const auto& past : kfs_mapping) {
             if (query - past->GetID() < static_cast<size_t>(std::max(7, options_.closest_id_th_))) break;
-            const Vec3d offset = past->GetOptPose().translation() - position;
+            const Vec3d offset = primary_.at(past->GetID()).translation() - position;
             if (offset.head<2>().norm() >= 6.) continue;
             const double d = offset.norm();
             if (d < range) {
@@ -162,11 +169,11 @@ void LoopClosing::DetectLoopCandidates() {
     }
     revisit_pending_ = false;
 
-    const auto current = cur_kf_->GetOptPose();
+    const auto current = primary_.back();
     std::vector<Revisit> pool;
     for (const auto& kf : kfs_mapping) {
         if (cur_kf_->GetID() - kf->GetID() < static_cast<size_t>(std::max(7, options_.closest_id_th_))) break;
-        const Vec3d d = kf->GetOptPose().translation() - current.translation();
+        const Vec3d d = primary_.at(kf->GetID()).translation() - current.translation();
         if (d.head<2>().norm() < options_.max_range_) pool.push_back({kf->GetID(), d.norm()});
     }
     const auto choices = SelectRevisits(std::move(pool), std::max(0, options_.min_id_interval_));
@@ -183,9 +190,9 @@ void LoopClosing::DetectLoopCandidates() {
         LoopCandidate previous;
         for (size_t lag = 1; lag <= span && lag < end; ++lag) {
             const size_t j = end - lag;
-            const Vec3d q = all_keyframes_[j]->GetOptPose().translation();
+            const Vec3d q = primary_.at(j).translation();
             for (size_t i = 0; i + age <= j; ++i) {
-                const double d = (all_keyframes_[i]->GetOptPose().translation() - q).norm();
+                const double d = (primary_.at(i).translation() - q).norm();
                 if (d < best && d < options_.max_range_) {
                     best = d;
                     previous = LoopCandidate(i, j);
@@ -294,7 +301,7 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
         return;
     }
 
-    Mat4f Tw2 = (kf1->GetOptPose().inverse() * kf2->GetOptPose()).matrix().cast<float>();
+    Mat4f Tw2 = (primary_.at(c.idx1_).inverse() * primary_.at(c.idx2_)).matrix().cast<float>();
 
     const Mat4f initial = Tw2;
     /// 不同分辨率下的匹配
@@ -438,7 +445,7 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
 void LoopClosing::PoseOptimization() {
     auto v = std::make_shared<miao::VertexSE3>();
     v->SetId(cur_kf_->GetID());
-    v->SetEstimate(cur_kf_->GetOptPose());
+    v->SetEstimate(primary_.back());
     // The entire graph is relative. Resolve its six global gauge freedoms
     // by retaining the first odometry frame as the map coordinate frame.
     v->SetFixed(cur_kf_->GetID() == 0);
@@ -446,6 +453,7 @@ void LoopClosing::PoseOptimization() {
     optimizer_->AddVertex(v);
     kf_vert_.emplace_back(v);
     structure_->Append(cur_kf_, last_kf_);
+    track_->Append(cur_kf_->GetCloud());
 
     /// 上一个关键帧的运动约束
     /// TODO 3D激光最好是跟前面多个帧都有关联
@@ -504,6 +512,7 @@ void LoopClosing::PoseOptimization() {
 
     // Odometry-only vertices already start at the relative-pose solution.
     if (!options_.optimize_on_every_keyframe_ && candidates_.empty()) {
+        Publish({}, false);
         return;
     }
 
@@ -710,20 +719,71 @@ void LoopClosing::PoseOptimization() {
         }
     }
 
-    /// get results
-    for (auto& vert : kf_vert_) {
-        SE3 pose = vert->Estimate();
-        all_keyframes_[vert->GetId()]->SetOptPose(pose);
-    }
-
-    if (loop_cb_) {
-        loop_cb_();
-    }
-
+    Publish(verified, true);
     LOG(INFO) << "optimize finished, loops: " << edge_loops_.size();
+}
 
-    // LOG(INFO) << "lc: cur kf " << cur_kf_->GetID() << ", opt: " << cur_kf_->GetOptPose().translation().transpose()
-    //           << ", lio: " << cur_kf_->GetLIOPose().translation().transpose();
+// The primary pose graph supplies the initial means and the loop decision.
+// Do not feed a scan correspondence back as a new loop or an odometry step.
+void LoopClosing::Publish(const std::vector<LoopCandidate>& verified, bool moved) {
+    const auto tick = std::chrono::steady_clock::now();
+    if (moved) {
+        for (const auto& v : kf_vert_) primary_.at(v->GetId()) = v->Estimate();
+    }
+    bool busy = false;
+    if (options_.sensor_busy_ && options_.sensor_busy_()) {
+        if (!verified.empty()) YieldToSensors(options_.sensor_busy_);
+        busy = options_.sensor_busy_();
+    }
+    std::vector<SE3> proposal;
+    structure::SurfaceTrack::Statistics stats;
+    bool changed = track_->Update(primary_, verified, std::max(7, options_.closest_id_th_), moved,
+                                  busy, proposal, stats);
+    // Check the full nonlinear residual in the same coordinates and metric
+    // as EdgeSE3. A refinement may not invalidate a verified constraint.
+    const auto preserves_loops = [&](const std::vector<SE3>& poses) {
+        for (const auto& e : edge_loops_) {
+            if (e->Level()) continue;
+            auto from = e->GetVertex(0)->GetId(), to = e->GetVertex(1)->GetId();
+            const SE3 d = e->GetMeasurement().inverse() * (poses.at(from).inverse() * poses.at(to));
+            Vec6d r;
+            r.head<3>() = d.translation();
+            r.tail<3>() = d.so3().unit_quaternion().vec();
+            e->ComputeError();
+            const double cost = r.dot(e->Information() * r);
+            if (!std::isfinite(cost) || cost > std::max(options_.rk_loop_th_, e->Chi2()) + 1e-8) return false;
+        }
+        return true;
+    };
+    double fraction = changed ? 1. : 0.;
+    while (changed && !preserves_loops(proposal)) {
+        if (fraction <= .125) {
+            changed = false;
+            fraction = 0.;
+            break;
+        }
+        fraction *= .5;
+        for (size_t k = 0; k < primary_.size(); ++k) {
+            const SE3& anchor = primary_[k];
+            const SE3& p = proposal[k];
+            const SO3 delta = SO3::exp(.5 * (p.so3() * anchor.so3().inverse()).log());
+            proposal[k] = SE3(delta * anchor.so3(), .5 * (anchor.translation() + p.translation()));
+        }
+    }
+    const auto& output = changed ? proposal : primary_;
+    if (moved || changed) {
+        for (size_t k = 0; k < output.size(); ++k) all_keyframes_[k]->SetOptPose(output[k]);
+        if (loop_cb_) loop_cb_();
+    } else {
+        cur_kf_->SetOptPose(primary_.back());
+    }
+    if (options_.verbose_ && (stats.pairs || stats.attempted)) {
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tick).count();
+        LOG(INFO) << "contact update id=" << cur_kf_->GetID() << " tested=" << stats.attempted
+                  << " pairs=" << stats.pairs << " points=" << stats.observations << " nodes=" << stats.vertices
+                  << " before=" << stats.before << " after=" << stats.after << " m=" << stats.max_translation
+                  << " rad=" << stats.max_angle << " fraction=" << fraction << " ms=" << ms;
+    }
 }
 
 }  // namespace lightning

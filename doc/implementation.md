@@ -263,6 +263,34 @@ while allowing another attempt on approach to a revisit. Candidates still depend
 on odometry proximity and NDT alignment. A stopped robot creates no new distance
 keyframes, so waiting alone cannot force recognition.
 
+### Local surface consistency after a verified revisit
+
+The loop worker keeps the primary graph estimates separate from the
+published keyframe poses. It uses only the primary estimates and relative
+odometry to select and initialize future loop candidates. A second, local
+solve can refine the poses used for visualization and map building. It
+does not add loop edges or feed an adjusted pose to the inertial filter.
+
+Each keyframe stores up to 192 small planar patches from its own cloud.
+After a loop survives graph verification, search around the two visits
+for mutually nearest patch centers. Require compatible normals, test the
+point-to-plane fit on alternating spatial subsets in both directions,
+and require support from at least three nearby query scans and multiple
+historical scans. Include neighboring observations to constrain changes
+of viewpoint. The contact information acts only along measured directions.
+The six-degree-of-freedom solve uses relative motion, a bounded region
+around supported pairs and a fixed origin. It has no prescribed ground
+height or slope.
+
+Refresh correspondences when the primary graph moves. Limit the active
+searches, query history and number of optimized poses. Skip optional
+work when the sensor queue is congested. Reject large increments, failed
+solves and non-decreasing linearized objectives. Backtrack the update
+against the nonlinear residuals of active loop edges. The primary solution
+remains available if these checks fail. This refinement requires overlap
+and a previously verified loop. It cannot recover a missed revisit or
+guarantee that the original registration selected the right surface.
+
 ## 3. Sensor timing and synchronization
 
 Pose lookup accepts an exact first sample, including when the queue contains

@@ -13,7 +13,7 @@
 #include "core/types/edge_se3.h"
 
 namespace lightning {
-namespace structure { class History; }
+namespace structure { class History; class SurfaceTrack; }
 
 /**
  * 基于grid ndt的回环检测
@@ -74,6 +74,7 @@ class LoopClosing {
 
     /// 优化位姿
     void PoseOptimization();
+    void Publish(const std::vector<LoopCandidate>& verified, bool moved);
 
     Options options_;
 
@@ -89,6 +90,8 @@ class LoopClosing {
 
     std::shared_ptr<miao::Optimizer> optimizer_ = nullptr;
 
+    std::shared_ptr<structure::SurfaceTrack> track_;
+    std::vector<SE3> primary_;
     std::shared_ptr<structure::History> structure_;
     Mat6d info_motion_ = Mat6d::Identity();  // 关键帧间的运动信息阵
     Mat6d info_loops_ = Mat6d::Identity();   // 回环帧的信息矩阵
