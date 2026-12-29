@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -68,8 +69,9 @@ class FrameResequencer {
    private:
     struct TimedPoint {
         double t_abs = 0.0;
+        uint32_t offset = 0;      // byte offset of the point inside owner->data
+        uint32_t owner_slot = 0;  // owner index, filled when emitting a frame
         uint16_t ring = 0;
-        std::string bytes;
     };
 
     struct Chunk {
@@ -77,6 +79,7 @@ class FrameResequencer {
         double end = 0.0;    // actual last point time
         int group = 0;       // 0 = front 0..95, 1 = rear 96..191
         std::vector<TimedPoint> points;
+        std::shared_ptr<const sensor_msgs::msg::PointCloud2> owner;  // raw message backing points
     };
 
     struct Frame {
@@ -89,8 +92,10 @@ class FrameResequencer {
     static int FindFieldOffset(const sensor_msgs::msg::PointCloud2& msg, const std::string& name);
     static void SetHeaderStamp(sensor_msgs::msg::PointCloud2& msg, double stamp);
 
-    sensor_msgs::msg::PointCloud2::SharedPtr BuildOutput(const std::vector<TimedPoint>& points,
-                                                        double frame_begin, double frame_end);
+    sensor_msgs::msg::PointCloud2::SharedPtr BuildOutput(
+        const std::vector<TimedPoint>& points,
+        const std::vector<std::shared_ptr<const sensor_msgs::msg::PointCloud2>>& owners,
+        double frame_begin, double frame_end);
     std::vector<Frame> BuildFrames();
     bool EmitFrame(Frame& frame, std::vector<sensor_msgs::msg::PointCloud2::SharedPtr>& out);
     bool EmitTrimmedHeld(double cut, std::vector<sensor_msgs::msg::PointCloud2::SharedPtr>& out);
@@ -113,6 +118,11 @@ class FrameResequencer {
     size_t lone_group_frames_ = 0;
     double trimmed_tail_points_ = 0;
     double trimmed_tail_max_ms_ = 0.0;
+
+    // Lightweight profiling (always accumulated; logged at Flush when LIGHTNING_B4_PROFILE=1).
+    double prof_ingest_ms_ = 0.0;
+    double prof_flush_ms_ = 0.0;
+    uint64_t prof_ingest_calls_ = 0;
 };
 
 }  // namespace lightning

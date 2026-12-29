@@ -483,22 +483,25 @@ bool BlockSolver<Traits>::BuildSystem() {
     Hpp_->Clear();
 
     if (config_.parallel_) {
-        // clear b vector
+        // Deterministic parallel assembly:
+        // 1) Jacobians are edge-local and only read vertex estimates -> parallel.
+        // 2) ConstructQuadraticForm/CopyHessianToSolver updates shared vertex Hessian/bias;
+        //    running those in edge order makes the floating-point accumulation order
+        //    deterministic (the old par_unseq + per-vertex mutex made it run-to-run random).
         std::for_each(std::execution::par_unseq, optimizer_->IndexMapping().begin(), optimizer_->IndexMapping().end(),
                       [](const auto& v) { v->ClearQuadraticForm(); });
 
         std::for_each(std::execution::par_unseq, optimizer_->ActiveEdges().begin(), optimizer_->ActiveEdges().end(),
+                      [](const auto& e) { e->LinearizeOplus(); });
+
+        std::for_each(std::execution::seq, optimizer_->ActiveEdges().begin(), optimizer_->ActiveEdges().end(),
                       [](const auto& e) {
-                          /// 线性化，计算jacobian，可以并行
-                          e->LinearizeOplus();
-                          // 求AtA 和 AtB ，这个也可以并行，但需要锁每个block
                           e->ConstructQuadraticForm();
-                          // 将边的Hessian拷回大的hessian阵
                           e->CopyHessianToSolver();
                       });
 
-        // 将顶点的hessian拷回大的hessian阵
-        std::for_each(std::execution::par_unseq, optimizer_->ActiveVertices().begin(),
+        // 将顶点的hessian拷回大的hessian阵（按 ActiveVertices 原顺序）
+        std::for_each(std::execution::seq, optimizer_->ActiveVertices().begin(),
                       optimizer_->ActiveVertices().end(), [](const auto& v) { v->CopyHessianToSolver(); });
 
     } else {

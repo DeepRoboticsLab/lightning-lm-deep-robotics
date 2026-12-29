@@ -3,6 +3,8 @@
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <iomanip>
@@ -10,6 +12,27 @@
 #include <set>
 
 namespace lightning {
+
+namespace {
+uint64_t g_b4_hash = 1469598103934665603ULL;
+uint64_t g_b4_hash_frames = 0;
+uint64_t B4HashBytes(uint64_t h, const uint8_t* data, size_t n) {
+    for (size_t i = 0; i < n; ++i) { h ^= data[i]; h *= 1099511628211ULL; }
+    return h;
+}
+}  // namespace
+
+namespace {
+struct SteadyAccum {
+    std::chrono::steady_clock::time_point t0{std::chrono::steady_clock::now()};
+    double* dst = nullptr;
+    uint64_t* calls = nullptr;
+    ~SteadyAccum() {
+        if (dst) *dst += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (calls) ++*calls;
+    }
+};
+}  // namespace
 
 void FrameResequencer::Configure(const FrameResequenceOptions& options) {
     options_ = options;
@@ -86,34 +109,47 @@ std::vector<IMUPtr> FrameResequencer::TakeBufferedIMU() {
     return out;
 }
 
-sensor_msgs::msg::PointCloud2::SharedPtr FrameResequencer::BuildOutput(const std::vector<TimedPoint>& points,
-                                                                      double frame_begin, double frame_end) {
-    if (!ref_msg_ || points.empty() || points.size() < static_cast<size_t>(std::max(0, options_.min_points))) {
+sensor_msgs::msg::PointCloud2::SharedPtr FrameResequencer::BuildOutput(
+    const std::vector<TimedPoint>& points,
+    const std::vector<std::shared_ptr<const sensor_msgs::msg::PointCloud2>>& owners,
+    double frame_begin, double frame_end) {
+    if (!ref_msg_ || points.empty() || points.size() < static_cast<size_t>(std::max(0, options_.min_points)) ||
+        owners.empty()) {
         dropped_frames_++;
         return nullptr;
     }
 
-    std::set<int> low_rings;
-    std::set<int> high_rings;
+    // 192-line ring set is tiny: use bitmasks instead of a std::set node per point.
+    std::array<uint64_t, 4> low_mask{};
+    std::array<uint64_t, 4> high_mask{};
+    auto set_bit = [](std::array<uint64_t, 4>& mask, int idx) {
+        if (idx >= 0 && idx < 256) mask[static_cast<size_t>(idx) >> 6] |= (1ULL << (idx & 63));
+    };
     for (const auto& p : points) {
         if (p.ring < options_.ring_group_split) {
-            low_rings.insert(p.ring);
+            set_bit(low_mask, static_cast<int>(p.ring));
         } else {
-            high_rings.insert(p.ring);
+            set_bit(high_mask, static_cast<int>(p.ring) - options_.ring_group_split);
         }
     }
-    const bool both_groups = !low_rings.empty() && !high_rings.empty();
+    auto bit_count = [](const std::array<uint64_t, 4>& mask) {
+        int n = 0;
+        for (uint64_t v : mask) n += __builtin_popcountll(v);
+        return n;
+    };
+    const int low_rings = bit_count(low_mask);
+    const int high_rings = bit_count(high_mask);
+    const bool both_groups = low_rings > 0 && high_rings > 0;
     if (!both_groups) {
         lone_group_frames_++;
     }
     if (options_.require_both_ring_groups &&
-        (static_cast<int>(low_rings.size()) < options_.min_rings_each_group ||
-         static_cast<int>(high_rings.size()) < options_.min_rings_each_group)) {
+        (low_rings < options_.min_rings_each_group || high_rings < options_.min_rings_each_group)) {
         dropped_frames_++;
         if (emitted_frames_ < 8 || dropped_frames_ % 100 == 0) {
             LOG(WARNING) << "FrameResequencer: drop single/incomplete group frame at " << std::fixed
                          << std::setprecision(4) << frame_begin << " pts=" << points.size()
-                         << " rings low=" << low_rings.size() << " high=" << high_rings.size();
+                         << " rings low=" << low_rings << " high=" << high_rings;
         }
         return nullptr;
     }
@@ -128,11 +164,38 @@ sensor_msgs::msg::PointCloud2::SharedPtr FrameResequencer::BuildOutput(const std
     out->point_step = ref_msg_->point_step;
     out->row_step = static_cast<uint32_t>(points.size() * ref_msg_->point_step);
     out->is_dense = ref_msg_->is_dense;
-    out->data.resize(points.size() * ref_msg_->point_step);
+    const size_t out_step = static_cast<size_t>(ref_msg_->point_step);
+    out->data.resize(points.size() * out_step);
+    uint8_t* dst = out->data.data();
     for (size_t i = 0; i < points.size(); ++i) {
-        std::memcpy(out->data.data() + i * ref_msg_->point_step, points[i].bytes.data(), ref_msg_->point_step);
+        const auto& p = points[i];
+        if (p.owner_slot >= owners.size() || !owners[p.owner_slot]) {
+            dropped_frames_++;
+            return nullptr;
+        }
+        const auto& owner = *owners[p.owner_slot];
+        const size_t src_step = static_cast<size_t>(owner.point_step);
+        if (p.offset + src_step > owner.data.size()) {
+            dropped_frames_++;
+            return nullptr;
+        }
+        uint8_t* d = dst + i * out_step;
+        if (src_step == out_step) {
+            std::memcpy(d, owner.data.data() + p.offset, out_step);
+        } else {
+            std::memset(d, 0, out_step);
+            std::memcpy(d, owner.data.data() + p.offset, std::min(src_step, out_step));
+        }
     }
 
+    if (std::getenv("LIGHTNING_B4_HASH")) {
+        uint64_t h = B4HashBytes(B4HashBytes(1469598103934665603ULL, out->data.data(), out->data.size()),
+                                 reinterpret_cast<const uint8_t*>(&frame_begin), sizeof(frame_begin));
+        h = B4HashBytes(h, reinterpret_cast<const uint8_t*>(&frame_end), sizeof(frame_end));
+        h = B4HashBytes(h, reinterpret_cast<const uint8_t*>(&out->width), sizeof(out->width));
+        g_b4_hash = (g_b4_hash ^ h) * 1099511628211ULL;
+        ++g_b4_hash_frames;
+    }
     if (last_emitted_begin_ >= 0.0 && frame_begin <= last_emitted_begin_ + 1e-9) {
         LOG(ERROR) << "FrameResequencer: non-monotonic frame begin " << std::fixed << std::setprecision(6)
                    << frame_begin << " <= previous " << last_emitted_begin_;
@@ -143,7 +206,7 @@ sensor_msgs::msg::PointCloud2::SharedPtr FrameResequencer::BuildOutput(const std
     if (emitted_frames_ <= 8 || emitted_frames_ % 100 == 0) {
         LOG(INFO) << "FrameResequencer: emit #" << emitted_frames_ << " [" << std::fixed << std::setprecision(4)
                   << frame_begin << "," << frame_end << ") pts=" << points.size()
-                  << " rings low=" << low_rings.size() << " high=" << high_rings.size();
+                  << " rings low=" << low_rings << " high=" << high_rings;
     }
     return out;
 }
@@ -195,14 +258,21 @@ std::vector<FrameResequencer::Frame> FrameResequencer::BuildFrames() {
 
 bool FrameResequencer::EmitFrame(Frame& frame, std::vector<sensor_msgs::msg::PointCloud2::SharedPtr>& out) {
     std::vector<TimedPoint> pts;
+    std::vector<std::shared_ptr<const sensor_msgs::msg::PointCloud2>> owners;
     size_t total = 0;
     for (const auto& c : frame.chunks) total += c.points.size();
     pts.reserve(total);
+    owners.reserve(frame.chunks.size());
     for (auto& c : frame.chunks) {
-        for (auto& p : c.points) pts.push_back(std::move(p));
+        const uint32_t owner_slot = static_cast<uint32_t>(owners.size());
+        owners.push_back(c.owner);
+        for (auto& p : c.points) {
+            p.owner_slot = owner_slot;
+            pts.push_back(std::move(p));
+        }
     }
     std::sort(pts.begin(), pts.end(), [](const TimedPoint& a, const TimedPoint& b) { return a.t_abs < b.t_abs; });
-    auto msg = BuildOutput(pts, frame.begin, frame.end);
+    auto msg = BuildOutput(pts, owners, frame.begin, frame.end);
     if (msg) {
         out.push_back(msg);
     }
@@ -216,14 +286,19 @@ bool FrameResequencer::EmitTrimmedHeld(double cut, std::vector<sensor_msgs::msg:
     auto& f = held_frame_;
     const double overlap_ms = std::max(0.0, (f.end - cut) * 1e3);
     std::vector<TimedPoint> pts;
+    std::vector<std::shared_ptr<const sensor_msgs::msg::PointCloud2>> owners;
     size_t total = 0;
     for (const auto& c : f.chunks) total += c.points.size();
     pts.reserve(total);
+    owners.reserve(f.chunks.size());
     size_t dropped = 0;
     double dropped_ms = 0.0;
     for (auto& c : f.chunks) {
+        const uint32_t owner_slot = static_cast<uint32_t>(owners.size());
+        owners.push_back(c.owner);
         for (auto& p : c.points) {
             if (p.t_abs < cut - 1e-12) {
+                p.owner_slot = owner_slot;
                 pts.emplace_back(std::move(p));
             } else {
                 ++dropped;
@@ -243,7 +318,7 @@ bool FrameResequencer::EmitTrimmedHeld(double cut, std::vector<sensor_msgs::msg:
     if (pts.size() >= static_cast<size_t>(std::max(0, options_.min_points))) {
         std::sort(pts.begin(), pts.end(), [](const TimedPoint& a, const TimedPoint& b) { return a.t_abs < b.t_abs; });
         const double new_end = pts.back().t_abs;
-        auto msg = BuildOutput(pts, f.begin, new_end);
+        auto msg = BuildOutput(pts, owners, f.begin, new_end);
         if (msg) {
             out.push_back(msg);
             ok = true;
@@ -312,6 +387,7 @@ std::vector<sensor_msgs::msg::PointCloud2::SharedPtr> FrameResequencer::IngestLi
     if (!msg || msg->data.empty() || msg->point_step == 0) {
         return out;
     }
+    SteadyAccum prof{std::chrono::steady_clock::now(), &prof_ingest_ms_, &prof_ingest_calls_};
 
     const int ts_off = FindFieldOffset(*msg, "timestamp");
     const int ring_off = FindFieldOffset(*msg, "ring");
@@ -351,7 +427,7 @@ std::vector<sensor_msgs::msg::PointCloud2::SharedPtr> FrameResequencer::IngestLi
         TimedPoint point;
         point.t_abs = t;
         point.ring = ring;
-        point.bytes.assign(reinterpret_cast<const char*>(ptr), ps);
+        point.offset = static_cast<uint32_t>(i * ps);
         msg_points[g].push_back(std::move(point));
         t_latest_msg = std::max(t_latest_msg, t);
     }
@@ -374,6 +450,7 @@ std::vector<sensor_msgs::msg::PointCloud2::SharedPtr> FrameResequencer::IngestLi
             // Normal case: one group's single rotation is ONE chunk with its actual interval.
             Chunk c;
             c.group = g;
+            c.owner = msg;
             c.begin = pts.front().t_abs;
             c.end = pts.back().t_abs;
             c.points = std::move(pts);
@@ -398,6 +475,7 @@ std::vector<sensor_msgs::msg::PointCloud2::SharedPtr> FrameResequencer::IngestLi
             if (!part.empty()) {
                 Chunk c;
                 c.group = g;
+                c.owner = msg;
                 c.begin = part.front().t_abs;
                 c.end = part.back().t_abs;
                 c.points = std::move(part);
@@ -421,7 +499,16 @@ std::vector<sensor_msgs::msg::PointCloud2::SharedPtr> FrameResequencer::Flush() 
     if (!enabled_ || !ref_msg_) {
         return out;
     }
+    SteadyAccum prof{std::chrono::steady_clock::now(), &prof_flush_ms_, nullptr};
     DrainReady(1e100, out, true);
+    LOG(INFO) << "B4_PROFILE ingest_calls=" << prof_ingest_calls_
+              << " ingest_ms=" << std::fixed << std::setprecision(1) << prof_ingest_ms_
+              << " flush_ms=" << prof_flush_ms_
+              << " total_ms=" << (prof_ingest_ms_ + prof_flush_ms_)
+              << " avg_ms_per_lidar=" << (prof_ingest_calls_ ? (prof_ingest_ms_ + prof_flush_ms_) / prof_ingest_calls_ : 0.0);
+    if (std::getenv("LIGHTNING_B4_HASH")) {
+        LOG(INFO) << "B4_HASH frames=" << g_b4_hash_frames << " hash=" << g_b4_hash;
+    }
     LOG(INFO) << "FrameResequencer flush: frames=" << emitted_frames_ << " points=" << emitted_points_
               << " dropped_frames=" << dropped_frames_ << " lone_group_frames=" << lone_group_frames_
               << " trimmed_tail_points=" << trimmed_tail_points_

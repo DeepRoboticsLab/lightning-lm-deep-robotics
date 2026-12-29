@@ -192,6 +192,7 @@ void SlamSystem::SaveMap(const SaveMapService::Request::SharedPtr request,
 bool SlamSystem::SaveMap(const std::string& path) {
     sensor_queue_.WaitUntilIdle();
     if (lc_) lc_->WaitUntilIdle();
+    if (lc_) lc_->RunFinalOptimization();
     if (lio_->GetAllKeyframes().empty()) {
         LOG(ERROR) << "No keyframes to save; provide LiDAR and IMU data first";
         return false;
