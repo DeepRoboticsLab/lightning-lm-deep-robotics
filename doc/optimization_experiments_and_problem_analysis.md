@@ -1,8 +1,7 @@
 # 优化方案：实验与问题分析
 
-版本：L27（分支/tag `L27`）  
-数据：LibraryF（11,098 帧）与 field（3,575 帧），各含 skip 0–3 四个抽帧设置  
-
+版本：L27（分支/tag `L27`）
+数据：LibraryF（11,098 帧）与 field（3,575 帧），各含 skip 0–3 四个抽帧设置
 
 ---
 
@@ -23,7 +22,6 @@
 
 以下全部来自 L27 版本对每个数据集、每个 skip、每种高度模式各运行一次数据展示，其中skip是指每隔多少帧取一帧用来建图，以减小在嵌入式设备的运算压力。
 
-
 ## 1.1  LibraryF 数据集
 
 ![Library hall — reconstructed area — L27 — default height handling](images/optimization_l27/default/libraryf_maps.png)
@@ -36,6 +34,7 @@
 四个图像分别是 L27 在 LibraryF 数据集上跳帧0、1、2、3的回环触发位姿图
 
 ## 1.2 field 数据集
+
 ![Field — reconstructed area — L27 — default height handling](images/optimization_l27/default/field_maps.png)
 四个图像分别是 L27 在 field 数据集上跳帧0、1、2、3的建图效果
 
@@ -44,7 +43,6 @@
 
 ![Field — revisit matching — L27 skip 0–3 — default height handling](images/optimization_l27/default/field_revisit_all.png)
 四个图像分别是 L27 在 field 数据集上跳帧0、1、2、3的回环触发位姿图。图3回环未识别是由于该数据集能够用于回环识别的长度较短，而这段时间恰好正处于回环检测冷却导致没有识别出来。
-
 
 # 2 是什么导致现在的建图问题
 
@@ -60,12 +58,8 @@
 图中蓝色线条是数据集 LibraryF 中的俯仰角统计，紫色线条是前端 LIO 点云匹配计算得到的Z轴高度。
 
 ![Field — forward ground slope and front-end vertical travel over time](images/optimization_l27/problem/01b_field_forward_slope_and_vertical_travel.png)
-图中蓝色线条是 field 数据集中的俯仰角统计（前向地面坡度），紫色线条是前端 LIO 计算得到的 Z 轴高度。
-
-![Field — forward ground slope and front-end vertical position statistics](images/optimization_l27/problem/01c_field_pitch_lioz_statistics.png)
+图中蓝色线条是 field 数据集中的俯仰角统计（前向地面坡度），紫色线条是前端 LIO 计算得到的 Z 轴高度。![Field — forward ground slope and front-end vertical position statistics](images/optimization_l27/problem/01c_field_pitch_lioz_statistics.png)
 统计汇总：左上为俯仰角随时间变化，右上为前端 Z 轴高度随时间变化，左下为俯仰角分布，右下为前端 Z 轴高度分布。
-
-Field 共 3,575 帧、时长 357.4 s；按与 LibraryF 相同的有效帧口径（地面拟合 inlier_ratio≥0.5、rms≤30 mm）保留 3,527 帧。俯仰角中位数 **0.28°**、p90 **1.19°**、p95 **1.52°**、最大值 **4.91°**（最小值 −16.41° 为少量离群帧，共享轴图中低于 −10° 的极值被裁剪显示）。前端 LIO Z 从 0 开始，约 110–120 s 升至约 +4.7 m，约 190 s 降至 −2.36 m，约 334 s 升至 +6.92 m，末端为 **+6.86 m**，全程范围 **9.28 m**。与 LibraryF 的长时段持续俯仰漂移不同，field 的俯仰角中位数很小，但前端 Z 仍有明显起伏和末端约 +6.86 m 的偏差；说明仅靠“俯仰角中位数小”并不能保证高度一致，仍需要回环与可选的 `with_height` 高度一致性处理。
 
 
 具体机制：
@@ -99,29 +93,19 @@ L27 中该选项的实现语义：
 
 #### LibraryF 数据集（with_height: true）
 
-**建图效果图**
-
 ![Library hall — reconstructed area — L27 — height kept consistent](images/optimization_l27/height/libraryf_maps.png)
 四个图像分别是 L27 在 LibraryF 数据集上跳帧 0、1、2、3 的单层建图效果（with_height）
-
-**Z 轴两个方向视图**
 
 ![Library hall — side profiles in two viewing directions — L27 — height kept consistent](images/optimization_l27/height/libraryf_side_profiles.png)
 图像分别是 L27 在 LibraryF 数据集上跳帧 0、1、2、3 的 Z 轴两个方向视图（with_height）
 
-**回环匹配图**
 
 ![Library hall — revisit matching — L27 skip 0–3 — height kept consistent](images/optimization_l27/height/libraryf_revisit_all.png)
-四张回环匹配图按 2×2 拼接：左上 skip 0、右上 skip 1、左下 skip 2、右下 skip 3（with_height）；蓝圈+蓝线为接收回环当前帧及对应 anchor，红圈+红虚线为被拒绝回环当前帧及候选 anchor；背景为按高度着色的地图
+四个图像分别是 L27 在 LibraryF 数据集上跳帧 0、1、2、3 的回环匹配图（with_height）
 
 #### field 数据集（with_height: true）
-
-**建图效果图**
-
 ![Field — reconstructed area — L27 — height kept consistent](images/optimization_l27/height/field_maps.png)
 四个图像分别是 L27 在 field 数据集上跳帧 0、1、2、3 的单层建图效果（with_height）
-
-**Z 轴两个方向视图**
 
 ![Field — side profiles in two viewing directions — L27 — height kept consistent](images/optimization_l27/height/field_side_profiles.png)
 图像分别是 L27 在 field 数据集上跳帧 0、1、2、3 的 Z 轴两个方向视图（with_height）
@@ -131,7 +115,6 @@ L27 中该选项的实现语义：
 ![Field — revisit matching — L27 skip 0–3 — height kept consistent](images/optimization_l27/height/field_revisit_all.png)
 图像分别是 L27 在 field 数据集上的回环匹配图（with_height）
 
-> 对比 §2.1.1 可见：默认图中的“分层”是 z 漂移造成的；打开 `with_height` 后，同样的单层场景被压成单层，但回环/触发/final 接受边与默认一致，顶视图不再变形——这是把高度约束放到 final 回环接受之后的结果。
 
 ---
 
@@ -139,31 +122,31 @@ L27 中该选项的实现语义：
 
 ### 2.2.1 无法回环是由于大部分只有前雷达有效，导致物体特征减少
 
-下面只给出两个数据集的前后雷达发布统计图：横坐标是雷达帧序号（从 0 开始），纵坐标是该帧**前雷达 + 后雷达点云的 ring 数**（堆叠柱状，蓝色 = 前雷达 rings，橙色 = 后雷达 rings）。前后组各最多 96 条 ring，合计最多 192 条；某种颜色变短或消失，表示该组该帧缺线或未发布。
+下面两图用三个角度展示两个数据集的前后雷达发布情况：上方是每帧前/后雷达**点云数**（21 帧滚动中位线；横轴底部竖线标出后雷达缺失的帧），左下是整段录制的**前/后雷达总点数及占比**，右下是**后雷达出现的帧占比**。蓝色 = 前雷达，橙色 = 后雷达。
 
 **LibraryF 数据集**
 
-![LibraryF — front and rear radar rings per frame](images/optimization_l27/problem/06_front_rear_rings_libraryf.png)
-图：LibraryF 每帧的前雷达（蓝）+ 后雷达（橙）ring 数；横轴为雷达帧序号，纵轴为 ring 数。
+![LibraryF — front and rear radar publication](images/optimization_l27/problem/06_front_rear_publication_libraryf.png)
+图：LibraryF 的逐帧前后雷达点云数、总点数占比与后雷达出现帧占比。
 
-- LibraryF 共 **11,098 帧**，前雷达在每一帧都有数据（10,074 帧为完整 96 线，1,024 帧少于 96 线）。
-- **后雷达只在第 0–1,713 帧出现（1,487 帧，其中 63 帧少于 96 线）**；从第 1,714 帧到 10,997 帧共 **9,384 帧（约 84.5%）完全没有后雷达数据**，只剩前雷达。
-- 也就是说，LibraryF 只有最开始约 1 分钟有前后双雷达视野，后面大部分时间实际上是单向前雷达建图；前雷达自身也存在 1,024 帧缺线。
+- LibraryF 共 **11,098 帧**；后雷达只在第 0–1,713 帧出现，共 **1,487 帧（13.4%）**；之后 **9,611 帧（86.6%）只有前雷达**。
+- 整段录制中，前雷达总点数 **397.8 M（85.9%）**，后雷达只有 **65.2 M（14.1%）**；总点数 463.0 M。
+- 逐帧上，前雷达全程稳定在约 35–45k 点/帧；后雷达在出现阶段约 35–45k 点/帧，从第 1,714 帧起直接归零。也就是说 LibraryF 大部分时间只有单向前雷达视野，可复用的后方结构信息基本丢失。
 
 **Field 数据集**
 
-![Field — front and rear radar rings per frame](images/optimization_l27/problem/07_front_rear_rings_field.png)
-图：Field 每帧的前雷达（蓝）+ 后雷达（橙）ring 数；横轴为雷达帧序号，纵轴为 ring 数。
+![Field — front and rear radar publication](images/optimization_l27/problem/07_front_rear_publication_field.png)
+图：Field 的逐帧前后雷达点云数、总点数占比与后雷达出现帧占比。
 
-- Field 共 **3,575 帧**，前雷达每帧都有数据（2,329 帧为完整 96 线，1,246 帧少于 96 线）。
-- 后雷达在 **3,044 帧**出现；另有 **531 帧（约 14.9%）只有前雷达**，且都是分散的单帧掉线（不是整段缺失）。
-- 3,044 个前后组帧中，只有 1,963 帧是完整 192 线，**1,081 帧存在缺线**；后雷达出现时也有 77 帧少于 96 线。也就是说 Field 的后雷达大部分时间在线，但发布不稳定、频繁缺线或单帧丢失。
+- Field 共 **3,575 帧**；后雷达在 **3,044 帧（85.1%）**出现，另有 **531 帧（14.9%）只有前雷达**（图中横轴底部的竖线），且都是分散的单帧掉线。
+- 整段录制中，前雷达总点数 **113.3 M（45.1%）**，后雷达 **137.9 M（54.9%）**；总点数 251.2 M。后雷达单帧点数中位约 38.7k，高于前雷达的 27.3k。
+- 这说明 Field 的后雷达大部分时间在线、还贡献了超过一半的点数，但发布并不稳定：531 帧整帧缺失后雷达，3,044 个前后组帧中另有 1,081 帧线数不全。对回环而言，关键位置一旦遇到后组掉线或缺线，前后视野和点云分布就会突然变差。
 
 **为什么这会导致回环困难：**
 
-1. **视野与几何约束变少。** 只有前组时，缺少后方/侧后方的结构观测；后组缺线/缺帧又进一步减少稳定平面、墙体交界和角点。回环候选需要足够多、分布足够开的稳定特征来支撑 NDT 初配准与 GICP 精配准；只剩单向雷达时，同一位置可能没有足够重叠的几何，候选进不了队列或在最终验证中被淘汰。
+1. **视野与几何约束变少。** LibraryF 有 86.6% 的帧只剩前组，Field 也有 531 帧整帧缺失后雷达、1,081 帧缺线。缺少后方/侧后方观测会减少稳定平面、墙体交界和角点；回环候选需要足够多、分布足够开的稳定特征来支撑 NDT 初配准与 GICP 精配准，只剩单向雷达时，同一位置可能没有足够重叠的几何，候选进不了队列或在最终验证中被淘汰。
 2. **跳帧会进一步减少可用观测。** skip 越大，用于匹配的更新越稀疏：Field skip 2（every 3rd scan）最终没有接受任何回环，首尾距离 7.26 m；LibraryF 的 final 新增接受边也随 skip 变化（9 / 14 / 12 / 6），并不是抽帧越多越稳。跳帧能降低嵌入式平台的算力压力，但代价是回环候选与重叠更容易不足，因此需要更鲁棒的多帧验证，而不是降低门槛硬接受。
-3. **后组缺失不只是“少一半点”。** 后组缺线/掉帧会改变该帧点云的分布与时间覆盖；某组点跨越不同扫描窗口时还会带来运动畸变和匹配质量下降。只剩前组时，结构分布更偏向一侧，容易在长廊/拐角出现方向性退化，回环更少。
+3. **后组缺失不只是“少一半点”。** 后组整帧掉线或缺线会改变该帧点云的分布与时间覆盖；某组点跨越不同扫描窗口时还会带来运动畸变和匹配质量下降。只剩前组时，结构分布更偏向一侧，容易在长廊/拐角出现方向性退化，回环更少。
 4. **平台约束下的取舍。** RK3588 等平台算力有限，无法通过大规模表面特征提取弥补视野/线数缺失；可行的是把有限观测下的回环识别做稳：多帧队列、严格几何门限、多假设与最终复核，避免把错误候选当真，同时尽量保留可通过验证的回环。缺少前后双视野带来的信息损失无法被算法“无中生有”，只能通过更鲁棒的验证与优化减少错误。
 
 ### 2.2.2 错误的回环在优化时会强行扭曲地图，导致墙壁弯曲，点云帧无法对齐等问题
@@ -254,14 +237,14 @@ L27 在 L26 基础上新增**可选的**高度一致单层模式；`with_height:
 
 ## 3.3 方案与问题对应关系
 
-| 问题 | 采用的措施 | 目的 / 取舍 |
-|---|---|---|
-| 200 ms 拼帧、帧时长/线数不规则 | 真实点时间戳 + B4 定时点重建 + 192-bit ring mask；异步 keyframe 处理与独立回环线程 | 不假设每帧 100 ms；降低前端高频分配，避免回环阻塞映射；不改变传感器输入事实 |
-| 后雷达不稳定 / 仅前雷达 → 回环少 | 多尺度 NDT + GICP 严格门限、3 帧队列触发、tail→head backtrack、final 多假设复核 | 用有限观测尽量找到稳定回环；不依赖大规模表面特征，适配 RK3588 等低算力平台 |
-| z 漂移造成分层 | 默认 `with_height: false` 保留完整 3D；可选 `with_height: true` 在 final 接受回环后做高度一致求解 | 默认不引入 z 约束；单层展示时同时保留默认回环网络，不牺牲回环数 |
-| 错误回环 → 墙壁弯曲/点云错位 | online Cauchy 鲁棒核 + 严格 quality/p90 门限 + 多帧一致性（rel_dt≤1.5 m/rel_dr≤8°）+ 校正量限制 + 接受前 trial/回滚 + IRLS | 降低错误约束进入图的概率；可能牺牲部分正确但波动大的回环，不做“降门槛换数量” |
-| 错误回环与高度先验互相污染 | L27 将高度约束从 online 回环几何解耦，仅在 final 后求解 | 避免高度压平改变匹配几何/锚点选择；回环决策与默认一致，并得到单层图 |
-| 部分设置仍无回环（如 Field skip 2） | 保持严格验证、不硬接受；用单层高度求解改善首尾几何 | 无 GT 下不把“更少回环”伪装成精度提升；当前限制明确记录 |
+| 问题                                | 采用的措施                                                                                                                    | 目的 / 取舍                                                                    |
+| ----------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| 200 ms 拼帧、帧时长/线数不规则      | 真实点时间戳 + B4 定时点重建 + 192-bit ring mask；异步 keyframe 处理与独立回环线程                                            | 不假设每帧 100 ms；降低前端高频分配，避免回环阻塞映射；不改变传感器输入事实    |
+| 后雷达不稳定 / 仅前雷达 → 回环少   | 多尺度 NDT + GICP 严格门限、3 帧队列触发、tail→head backtrack、final 多假设复核                                              | 用有限观测尽量找到稳定回环；不依赖大规模表面特征，适配 RK3588 等低算力平台     |
+| z 漂移造成分层                      | 默认 `with_height: false` 保留完整 3D；可选 `with_height: true` 在 final 接受回环后做高度一致求解                         | 默认不引入 z 约束；单层展示时同时保留默认回环网络，不牺牲回环数                |
+| 错误回环 → 墙壁弯曲/点云错位       | online Cauchy 鲁棒核 + 严格 quality/p90 门限 + 多帧一致性（rel_dt≤1.5 m/rel_dr≤8°）+ 校正量限制 + 接受前 trial/回滚 + IRLS | 降低错误约束进入图的概率；可能牺牲部分正确但波动大的回环，不做“降门槛换数量” |
+| 错误回环与高度先验互相污染          | L27 将高度约束从 online 回环几何解耦，仅在 final 后求解                                                                       | 避免高度压平改变匹配几何/锚点选择；回环决策与默认一致，并得到单层图            |
+| 部分设置仍无回环（如 Field skip 2） | 保持严格验证、不硬接受；用单层高度求解改善首尾几何                                                                            | 无 GT 下不把“更少回环”伪装成精度提升；当前限制明确记录                       |
 
 ---
 
