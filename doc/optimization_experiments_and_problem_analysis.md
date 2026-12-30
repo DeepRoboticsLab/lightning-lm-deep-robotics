@@ -15,7 +15,7 @@
 
 由于 M20 Pro 的 RK3588 等平台算力有限，无法依赖大规模表面特征提取去绕开这些问题；本方案选择**强化回环识别与验证**——用队列化触发、几何校验、确定性优化和最终队列复核，把可复用的场景约束用起来，而不是增加昂贵的表面特征或重前端。
 
-原始帧问题的统计图放在 **§2.2**（图 03–05）；分层/高度漂移的证据放在 **§2.1**（图 01–02）。
+原始帧问题的统计图放在 **§2.2**（图 06–07）；分层/高度漂移的证据放在 **§2.1**（图 01–02 及 field 补充统计图）。
 
 ---
 
@@ -82,7 +82,7 @@ Field 共 3,575 帧、时长 357.4 s；按与 LibraryF 相同的有效帧口径�
 
 ### 2.1.2 单层图（with_height）的使用
 
-如果设计文档/展示需要 **Z 轴一致的单层图**，在运行配置中把 `loop_closing.with_height` 设置为 `true` 即可：
+如果我们只需要建立单层图以提升Z轴高度的一致性，在运行配置中把 `loop_closing.with_height` 设置为 `true` 即可：
 
 ```yaml
 loop_closing:
@@ -94,12 +94,6 @@ L27 中该选项的实现语义：
 - **高度先验不进入 online 回环几何**：online 位姿优化、回环候选匹配、online 接受、final 队列验证与 final loop 优化都按默认 L26 几何运行；因此回环触发、online/final 接受边和 adaptive-Z 与默认逐项一致。
 - **final 回环全部接受后再做高度一致求解**：`ApplyHeightConsistency()` 重新建立全图优化，包含所有 motion 边、全部已接受回环边，以及每个关键帧的 `z=0` 高度先验（σ=0.1 m，information=100），首帧固定、其余关键帧自由，LM 优化后更新用于 `SaveMap` 的位姿。它不是把关键帧 z 直接置 0，而是带运动/回环约束的联合求解；顶视图足迹因此与默认一致。
 - **默认 `with_height: false`** 保留完整 3D 结果，原有 L26 默认行为不变。
-
-实测结果（L27 16 次运行，详见 §1.1 表格）：
-
-- LibraryF 地面高度 1st percentile 从默认的 −7.68 / −7.45 / −7.86 / −7.00 m 收敛到 −0.83 / −0.77 / −0.83 / −0.75 m；高度标准差从 3.83 / 3.88 / 3.93 / 3.30 m 降到 2.68 / 2.69 / 2.67 / 2.65 m；两个方向的 side profile 都成为平直单层地面。
-- Field 从 −2.90 / −3.07 / −3.33 / −4.01 m 收敛到 −0.76 / −0.76 / −0.78 / −0.77 m；顶视图足迹与默认一致；Field skip 2 首尾距离从 7.26 m 改善到 1.22 m（回环仍为 0，与默认相同）。
-- 8 组中 6 组首尾距离更小或持平；LibraryF skip 1 / skip 3 略大 3.86 m / 0.30 m（对应 1.8% / 0.1%），来自高度求解对姿态/水平的联动，回环网络未改变。
 
 **注意**：`with_height` 的绝对 `z=0` 强先验适合单层任务；如果任务本身是真实多层或存在较大真实坡道，应使用默认 `with_height: false`。它也不修复前端角度漂移的根因，只是给最终地图一个高度一致的单层约束。
 
@@ -135,7 +129,7 @@ L27 中该选项的实现语义：
 **回环匹配图**
 
 ![Field — revisit matching — L27 skip 0–3 — height kept consistent](images/optimization_l27/height/field_revisit_all.png)
-四张回环匹配图按 2×2 拼接：左上 skip 0、右上 skip 1、左下 skip 2、右下 skip 3（with_height）；蓝圈+蓝线为接收回环当前帧及对应 anchor，红圈+红虚线为被拒绝回环当前帧及候选 anchor；背景为按高度着色的地图
+图像分别是 L27 在 field 数据集上的回环匹配图（with_height）
 
 > 对比 §2.1.1 可见：默认图中的“分层”是 z 漂移造成的；打开 `with_height` 后，同样的单层场景被压成单层，但回环/触发/final 接受边与默认一致，顶视图不再变形——这是把高度约束放到 final 回环接受之后的结果。
 
@@ -289,6 +283,7 @@ L27 在 L26 基础上新增**可选的**高度一致单层模式；`with_height:
 - 完整图注、每张图的用途与提纲对应：`design_v1_L27/FIGURES_INDEX.md`
 - 16 次运行汇总：`design_v1_L27/all_16_runs_summary.csv`
 - 地图指标对比：`design_v1_L27/l27_map_summary.csv`
-- 原始帧统计：`design_v1_L27/data/raw_publish_stats.csv`；field 前后组统计脚本：`design_v1_L27/field_group_stats.py`
-- 图件包：`design_v1_L27_figures.zip`（29 张图 + 配置 + 日志 + 汇总）
+- 原始帧统计：`design_v1_L27/data/raw_publish_stats.csv`、`design_v1_L27/data/field_raw_publish_stats.csv`；field 逐帧前后组统计脚本：`design_v1_L27/field_group_stats.py`
+- field 俯仰角/LIO Z 逐帧数据与统计脚本：`analysis/libraryf_20261223/field_pitch_lioz/all_frames_pitch_lioz.csv`、`plot_field_pitch_lioz.py`
+- 图件包：`design_v1_L27_figures.zip`（配置、日志与汇总；最新回环总图、field 统计图与 ring 图以 `doc/images/optimization_l27/` 为准）
 - 根因/兼容性分析补充：`design_v1/HEIGHT_DECOUPLED_SOLUTION.md`、`design_v1/WITH_HEIGHT_LOOP_REGRESSION_ANALYSIS.md`
