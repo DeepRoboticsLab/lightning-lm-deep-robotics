@@ -1,5 +1,8 @@
 #include "pointcloud_preprocess.h"
+#include <algorithm>
+#include <cmath>
 #include <execution>
+#include <limits>
 
 #include <glog/logging.h>
 
@@ -12,6 +15,9 @@ void PointCloudPreprocess::Set(LidarType lid_type, double bld, int pfilt_num) {
 }
 
 void PointCloudPreprocess::Process(const sensor_msgs::msg::PointCloud2 ::SharedPtr &msg, PointCloudType::Ptr &pcl_out) {
+    has_exact_scan_times_ = false;
+    scan_begin_time_ = 0.0;
+    scan_end_time_ = 0.0;
     switch (lidar_type_) {
         case LidarType::ROBOSENSE:
             RoboSenseHandler(msg);
@@ -30,6 +36,9 @@ void PointCloudPreprocess::Process(const sensor_msgs::msg::PointCloud2 ::SharedP
 
 void PointCloudPreprocess::Process(const livox_ros_driver2::msg::CustomMsg::SharedPtr &msg,
                                    PointCloudType::Ptr &pcl_out) {
+    has_exact_scan_times_ = false;
+    scan_begin_time_ = 0.0;
+    scan_end_time_ = 0.0;
     cloud_out_.clear();
     cloud_full_.clear();
 
@@ -83,6 +92,9 @@ void PointCloudPreprocess::Process(const livox_ros_driver2::msg::CustomMsg::Shar
 void PointCloudPreprocess::RoboSenseHandler(const sensor_msgs::msg::PointCloud2::SharedPtr &msg) {
     cloud_out_.clear();
     cloud_full_.clear();
+    has_exact_scan_times_ = false;
+    scan_begin_time_ = 0.0;
+    scan_end_time_ = 0.0;
 
     pcl::PointCloud<PointType> pl_orig;
     pcl::fromROSMsg(*msg, pl_orig);
@@ -90,28 +102,51 @@ void PointCloudPreprocess::RoboSenseHandler(const sensor_msgs::msg::PointCloud2:
     cloud_out_.reserve(plsize);
 
     double head_time = msg->header.stamp.sec + msg->header.stamp.nanosec / 1e9;
+    double min_pt_time = std::numeric_limits<double>::infinity();
+    double max_pt_time = -std::numeric_limits<double>::infinity();
 
     for (int i = 0; i < pl_orig.points.size(); i++) {
         if (i % point_filter_num_ != 0) {
             continue;
         }
 
-        double range = pl_orig.points[i].x * pl_orig.points[i].x + pl_orig.points[i].y * pl_orig.points[i].y +
-                       pl_orig.points[i].z * pl_orig.points[i].z;
+        const auto &src_pt = pl_orig.points[i];
+        if (!std::isfinite(src_pt.x) || !std::isfinite(src_pt.y) || !std::isfinite(src_pt.z) ||
+            !std::isfinite(src_pt.timestamp)) {
+            continue;
+        }
+
+        double range = src_pt.x * src_pt.x + src_pt.y * src_pt.y + src_pt.z * src_pt.z;
 
         if (range < (blind_ * blind_)) {
             continue;
         }
 
-        PointType added_pt;
-        added_pt.x = pl_orig.points[i].x;
-        added_pt.y = pl_orig.points[i].y;
-        added_pt.z = pl_orig.points[i].z;
-        added_pt.intensity = pl_orig.points[i].intensity;
+        min_pt_time = std::min(min_pt_time, src_pt.timestamp);
+        max_pt_time = std::max(max_pt_time, src_pt.timestamp);
 
-        added_pt.timestamp = (pl_orig.points[i].timestamp - head_time) * 1e3;  //  / 1e6;  // curvature unit: ms
+        PointType added_pt;
+        added_pt.x = src_pt.x;
+        added_pt.y = src_pt.y;
+        added_pt.z = src_pt.z;
+        added_pt.intensity = src_pt.intensity;
+        added_pt.timestamp = src_pt.timestamp;  // absolute seconds until the common origin is known
 
         cloud_out_.points.push_back(added_pt);
+    }
+
+    double ref_time = head_time;
+    if (!cloud_out_.points.empty() && std::isfinite(min_pt_time) && std::isfinite(max_pt_time) &&
+        max_pt_time >= min_pt_time && std::abs(min_pt_time - head_time) < 1.0 &&
+        std::abs(max_pt_time - head_time) < 1.0 && (max_pt_time - min_pt_time) < 1.0) {
+        has_exact_scan_times_ = true;
+        scan_begin_time_ = min_pt_time;
+        scan_end_time_ = max_pt_time;
+        ref_time = min_pt_time;
+    }
+
+    for (auto &pt : cloud_out_.points) {
+        pt.timestamp = (pt.timestamp - ref_time) * 1e3;  // relative milliseconds for this frame
     }
 
     cloud_out_.width = cloud_out_.size();

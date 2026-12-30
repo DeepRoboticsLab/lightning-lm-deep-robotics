@@ -188,8 +188,11 @@ exclude build products, `__pycache__` and `.pyc`. Never transfer x86 binaries to
 
 ## 4. Algorithm invariants
 
-- Preserve full 3D estimation: `loop_closing.with_height`, `lidar_loc.force_2d`
-  and `system.with_g2p5` stay false. Do not disguise drift with a z constraint.
+- Preserve full 3D LIO estimation. `lidar_loc.force_2d` and `system.with_g2p5` stay
+  false. The L27 candidate enables `loop_closing.with_height: true` by default as a
+  final post-loop height-consistency pass; keep it decoupled from online loop
+  geometry, and keep `with_height: false` as the unconstrained 3D path for
+  multi-level/ramp sites.
 - M20 uses inertial translation and gyro rotation. Mid360 uses constant-velocity
   translation and gyro rotation. Its mean and Jacobian must agree: no acceleration,
   bias or gravity coupling into translation when mean acceleration is disabled.

@@ -108,9 +108,12 @@ from the scan header. IMU units are rad/s and m/s². Playback rate changes proce
 speed, not acquisition timestamps. The estimator does not calibrate clock offsets;
 publishing `/clock` cannot repair incorrect sensor timestamps.
 
-Both presets estimate full 3D motion without fixed-height or planar constraints.
-M20 uses inertial translation; Mid360 uses constant-velocity translation with gyro
-rotation. See [implementation notes](doc/implementation.md) for the models.
+Both presets estimate full 3D LIO motion. The final height-consistency pass
+(`loop_closing.with_height: true`) is enabled by default; it runs only after final
+loop acceptance and is decoupled from online loop geometry. Set it to `false` for
+unconstrained 3D maps or genuinely multi-level/ramp sites. M20 uses inertial
+translation; Mid360 uses constant-velocity translation with gyro rotation. See
+[implementation notes](doc/implementation.md) for the models.
 
 Dataset applications open a Pangolin viewer when `system.with_ui: true`.
 Use an OpenGL desktop with `DISPLAY` set. For headless processing, copy the preset,

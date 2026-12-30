@@ -19,6 +19,7 @@
 #include "common/imu.h"
 #include "common/keyframe.h"
 #include "common/measure_group.h"
+#include "core/lio/frame_resequencer.h"
 
 namespace lightning {
 
@@ -77,6 +78,7 @@ class SlamSystem {
     /// 处理点云
     void ProcessLidar(const sensor_msgs::msg::PointCloud2::SharedPtr& cloud);
     void ProcessLidar(const livox_ros_driver2::msg::CustomMsg::SharedPtr& cloud);
+    void FlushLidarFrames();
 
     /// 实时模式下的spin
     void Spin();
@@ -99,6 +101,7 @@ class SlamSystem {
     std::string map_name_;  // 地图名
 
     std::shared_ptr<LaserMapping> lio_ = nullptr;       // lio 前端
+    FrameResequencer frame_resequencer_;                // B1: merged dual-LiDAR 100 ms re-binning
     std::unique_ptr<SlamRecorder> recorder_;
     std::shared_ptr<LoopClosing> lc_ = nullptr;         // 回环检测
     std::shared_ptr<ui::PangolinWindow> ui_ = nullptr;  // ui

@@ -1,5 +1,5 @@
 # Livox Mid360 — shared mapping and localization preset.
-# All six pose degrees of freedom remain unconstrained.
+# Full 3D front-end / loop geometry; with_height only adds a final height-consistency pass.
 common:
   sensor_qos: best_effort
   lidar_topic: points_raw
@@ -65,7 +65,7 @@ loop_closing:
   closest_id_th: 50
   max_range: 20.0
   ndt_score_th: 0.6
-  with_height: false
+  with_height: true
   optimize_on_every_keyframe: false
 lidar_loc:
   enable_parking_static: true

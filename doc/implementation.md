@@ -75,16 +75,19 @@ This model does not lock height or remove the need for IMU timestamps/gyro data.
 | Loop keyframe gap / minimum ID interval | 20 / 20 | 20 / 20 |
 | Closest ID threshold / loop range | 20 / 60 m | 50 / 20 m |
 | Loop NDT score threshold | 0.6 | 0.6 |
+| Final height consistency (`with_height`) | true | true |
 | Optimize on every keyframe | true | false |
 
 Extrinsics use `p_imu = R_imu_lidar p_lidar + t_imu_lidar`. The Mid360 translation
 belongs to the reference mounting, not the product specification. Calibrate a new
 installation; do not change these values as a cosmetic reconstruction fix.
 
-Both presets disable Anderson acceleration (`use_aa`), fixed-height loop priors,
-2D localization projection, and g2p5 output. They enable loop closure and the 3D
-viewer. Preserve the six pose degrees of freedom across slopes and multi-level
-scenes. Global map tilt alone is not evidence that a height constraint is needed.
+Both presets disable Anderson acceleration (`use_aa`), 2D localization
+projection, and g2p5 output; they enable loop closure and the 3D viewer. Online
+and loop geometry keep all six pose degrees of freedom. The L27 candidate enables
+the final post-loop height-consistency pass (`loop_closing.with_height: true`) by
+default; set `with_height: false` for unconstrained 3D maps and multi-level/ramp
+sites. Global map tilt alone is not evidence that a height constraint is needed.
 
 The recording presets keep `fasterlio.skip_lidar_num: 0`. New default onboard
 runtime copies use `2` for both M20 and AGX: after initialization, every second

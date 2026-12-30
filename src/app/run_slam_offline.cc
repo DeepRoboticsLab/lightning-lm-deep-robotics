@@ -55,6 +55,7 @@ int main(int argc, char** argv) {
         }
         bag.Go();
         if (FLAGS_replay_recording && sequence == 0) throw std::runtime_error("No recorded SLAM inputs in bag");
+        system.FlushLidarFrames();
         if (!system.SaveMap(FLAGS_map_path)) return 1;
         if (!system.FinishRecording()) return 2;
         LOG(INFO) << "done";

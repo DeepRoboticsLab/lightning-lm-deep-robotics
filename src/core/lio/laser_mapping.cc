@@ -382,21 +382,33 @@ void LaserMapping::ProcessPointCloud2(const sensor_msgs::msg::PointCloud2::Share
     Timer::Evaluate(
         [&, this]() {
             scan_count_++;
-            double timestamp = ToSec(msg->header.stamp);
-            if (timestamp < last_timestamp_lidar_) {
-                LOG(ERROR) << "lidar loop back, dt: " << timestamp - last_timestamp_lidar_;
-                return;
-            }
-
-            LOG(INFO) << "get cloud at " << std::setprecision(14) << timestamp
-                      << ", latest imu: " << last_timestamp_imu_;
-
             CloudPtr cloud(new PointCloudType());
             preprocess_->Process(msg, cloud);
 
+            const double header_time = ToSec(msg->header.stamp);
+            const bool exact = preprocess_->HasExactScanTimes();
+            double timestamp = exact ? preprocess_->LastScanBeginTime() : header_time;
+            double scan_end = exact ? preprocess_->LastScanEndTime() : header_time;
+
+            if (exact) {
+                // Accept small header jitter as long as the physical scan end advances.
+                if (last_scan_end_time_ > 0.0 && scan_end <= last_scan_end_time_ + 1e-6) {
+                    LOG(WARNING) << "Discard duplicate/older merged LiDAR scan, end=" << std::setprecision(14) << scan_end;
+                    return;
+                }
+            } else if (header_time < last_timestamp_lidar_) {
+                LOG(ERROR) << "lidar loop back, dt: " << header_time - last_timestamp_lidar_;
+                return;
+            }
+
+            LOG(INFO) << "get cloud at " << std::setprecision(14) << timestamp << ".." << scan_end
+                      << ", latest imu: " << last_timestamp_imu_;
+
             lidar_buffer_.push_back(cloud);
             time_buffer_.push_back(timestamp);
-            last_timestamp_lidar_ = timestamp;
+            scan_end_buffer_.push_back(scan_end);
+            last_scan_end_time_ = std::max(last_scan_end_time_, scan_end);
+            last_timestamp_lidar_ = std::max(last_timestamp_lidar_, header_time);
         },
         "Preprocess (Standard)");
 }
@@ -420,6 +432,7 @@ void LaserMapping::ProcessPointCloud2(const livox_ros_driver2::msg::CustomMsg::S
 
             lidar_buffer_.push_back(cloud);
             time_buffer_.push_back(timestamp);
+            scan_end_buffer_.push_back(timestamp);
             last_timestamp_lidar_ = timestamp;
         },
         "Preprocess (Standard)");
@@ -441,6 +454,7 @@ void LaserMapping::ProcessPointCloud2(CloudPtr cloud) {
 
             lidar_buffer_.push_back(cloud);
             time_buffer_.push_back(timestamp);
+            scan_end_buffer_.push_back(timestamp);
             last_timestamp_lidar_ = timestamp;
         },
         "Preprocess (Standard)");
@@ -451,6 +465,7 @@ bool LaserMapping::SyncPackages() {
     while (lidar_buffer_.size() > 32) {
         lidar_buffer_.pop_front();
         time_buffer_.pop_front();
+        scan_end_buffer_.pop_front();
         lidar_pushed_ = false;
         LOG(ERROR) << "LiDAR synchronization queue overflow: check IMU input and timestamps";
     }
@@ -462,8 +477,14 @@ bool LaserMapping::SyncPackages() {
     if (!lidar_pushed_) {
         measures_.scan_ = lidar_buffer_.front();
         measures_.lidar_begin_time_ = time_buffer_.front();
+        const double explicit_end = scan_end_buffer_.empty() ? measures_.lidar_begin_time_ : scan_end_buffer_.front();
 
-        if (measures_.scan_->points.size() <= 1) {
+        if (explicit_end > measures_.lidar_begin_time_ + 1e-6) {
+            const double span = explicit_end - measures_.lidar_begin_time_;
+            scan_num_++;
+            lidar_end_time_ = explicit_end;
+            lidar_mean_scantime_ += (span - lidar_mean_scantime_) / scan_num_;
+        } else if (measures_.scan_->points.size() <= 1) {
             LOG(WARNING) << "Too few input point cloud!";
             lidar_end_time_ = measures_.lidar_begin_time_ + lidar_mean_scantime_;
         } else if (measures_.scan_->points.back().timestamp / double(1000) < 0.5 * lidar_mean_scantime_) {
@@ -501,6 +522,9 @@ bool LaserMapping::SyncPackages() {
 
     lidar_buffer_.pop_front();
     time_buffer_.pop_front();
+    if (!scan_end_buffer_.empty()) {
+        scan_end_buffer_.pop_front();
+    }
     lidar_pushed_ = false;
 
     // LOG(INFO) << "sync: " << std::setprecision(14) << measures_.lidar_begin_time_ << ", " <<
