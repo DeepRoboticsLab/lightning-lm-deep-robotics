@@ -19,7 +19,7 @@
 
 ---
 
-## 1.1 优化结果
+# 1 优化结果
 
 以下全部来自 L27 版本对每个数据集、每个 skip、每种高度模式各运行一次数据展示，其中skip是指每隔多少帧取一帧用来建图，以减小在嵌入式设备的运算压力。
 
@@ -31,6 +31,11 @@
 ![Library hall — side profiles in two viewing directions — L27 — default height handling](images/optimization_l27/default/libraryf_side_profiles.png)
 图像分别是 L27 在 LibraryF 数据集上跳帧0、1、2、3的 Z 轴两个方向视图
 
+**回环匹配（默认高度处理）**
+
+![Library hall — revisit matching — L27 skip 0–3 — default height handling](images/optimization_l27/default/libraryf_revisit_all.png)
+四张回环匹配图按 2×2 拼接：左上 skip 0、右上 skip 1、左下 skip 2、右下 skip 3（默认高度处理）
+
 ### field 数据集
 ![Field — reconstructed area — L27 — default height handling](images/optimization_l27/default/field_maps.png)
 四个图像分别是 L27 在 field 数据集上跳帧0、1、2、3的建图效果
@@ -38,35 +43,11 @@
 ![Field — side profiles in two viewing directions — L27 — default height handling](images/optimization_l27/default/field_side_profiles.png)
 图像分别是 L27 在 field 数据集上跳帧0、1、2、3的 Z 轴两个方向视图
 
-### 回环匹配（默认高度处理）
+**回环匹配（默认高度处理）**
 
-**LibraryF 数据集**
+![Field — revisit matching — L27 skip 0–3 — default height handling](images/optimization_l27/default/field_revisit_all.png)
+四张回环匹配图按 2×2 拼接：左上 skip 0、右上 skip 1、左下 skip 2、右下 skip 3（默认高度处理）
 
-![Library hall — revisit matching — L27 skip 0 — default height handling](images/optimization_l27/default/libraryf_revisit_0.png)
-L27 skip 0（all scans used）回环匹配
-
-![Library hall — revisit matching — L27 skip 1 — default height handling](images/optimization_l27/default/libraryf_revisit_1.png)
-L27 skip 1（every 2nd scan used）回环匹配
-
-![Library hall — revisit matching — L27 skip 2 — default height handling](images/optimization_l27/default/libraryf_revisit_2.png)
-L27 skip 2（every 3rd scan used）回环匹配
-
-![Library hall — revisit matching — L27 skip 3 — default height handling](images/optimization_l27/default/libraryf_revisit_3.png)
-L27 skip 3（every 4th scan used）回环匹配
-
-**field 数据集**
-
-![Field — revisit matching — L27 skip 0 — default height handling](images/optimization_l27/default/field_revisit_0.png)
-L27 skip 0（all scans used）回环匹配
-
-![Field — revisit matching — L27 skip 1 — default height handling](images/optimization_l27/default/field_revisit_1.png)
-L27 skip 1（every 2nd scan used）回环匹配
-
-![Field — revisit matching — L27 skip 2 — default height handling](images/optimization_l27/default/field_revisit_2.png)
-L27 skip 2（every 3rd scan used）回环匹配
-
-![Field — revisit matching — L27 skip 3 — default height handling](images/optimization_l27/default/field_revisit_3.png)
-L27 skip 3（every 4th scan used）回环匹配
 
 ### 结果数据
 
@@ -147,24 +128,15 @@ L27 中该选项的实现语义：
 ![Library hall — reconstructed area — L27 — height kept consistent](images/optimization_l27/height/libraryf_maps.png)
 四个图像分别是 L27 在 LibraryF 数据集上跳帧 0、1、2、3 的单层建图效果（with_height）
 
-**回环匹配图**
-
-![Library hall — revisit matching — L27 skip 0 — height kept consistent](images/optimization_l27/height/libraryf_revisit_0.png)
-L27 skip 0（with_height）回环匹配
-
-![Library hall — revisit matching — L27 skip 1 — height kept consistent](images/optimization_l27/height/libraryf_revisit_1.png)
-L27 skip 1（with_height）回环匹配
-
-![Library hall — revisit matching — L27 skip 2 — height kept consistent](images/optimization_l27/height/libraryf_revisit_2.png)
-L27 skip 2（with_height）回环匹配
-
-![Library hall — revisit matching — L27 skip 3 — height kept consistent](images/optimization_l27/height/libraryf_revisit_3.png)
-L27 skip 3（with_height）回环匹配
-
 **Z 轴两个方向视图**
 
 ![Library hall — side profiles in two viewing directions — L27 — height kept consistent](images/optimization_l27/height/libraryf_side_profiles.png)
 图像分别是 L27 在 LibraryF 数据集上跳帧 0、1、2、3 的 Z 轴两个方向视图（with_height）
+
+**回环匹配图**
+
+![Library hall — revisit matching — L27 skip 0–3 — height kept consistent](images/optimization_l27/height/libraryf_revisit_all.png)
+四张回环匹配图按 2×2 拼接：左上 skip 0、右上 skip 1、左下 skip 2、右下 skip 3（with_height）
 
 #### field 数据集（with_height: true）
 
@@ -173,24 +145,15 @@ L27 skip 3（with_height）回环匹配
 ![Field — reconstructed area — L27 — height kept consistent](images/optimization_l27/height/field_maps.png)
 四个图像分别是 L27 在 field 数据集上跳帧 0、1、2、3 的单层建图效果（with_height）
 
-**回环匹配图**
-
-![Field — revisit matching — L27 skip 0 — height kept consistent](images/optimization_l27/height/field_revisit_0.png)
-L27 skip 0（with_height）回环匹配
-
-![Field — revisit matching — L27 skip 1 — height kept consistent](images/optimization_l27/height/field_revisit_1.png)
-L27 skip 1（with_height）回环匹配
-
-![Field — revisit matching — L27 skip 2 — height kept consistent](images/optimization_l27/height/field_revisit_2.png)
-L27 skip 2（with_height）回环匹配
-
-![Field — revisit matching — L27 skip 3 — height kept consistent](images/optimization_l27/height/field_revisit_3.png)
-L27 skip 3（with_height）回环匹配
-
 **Z 轴两个方向视图**
 
 ![Field — side profiles in two viewing directions — L27 — height kept consistent](images/optimization_l27/height/field_side_profiles.png)
 图像分别是 L27 在 field 数据集上跳帧 0、1、2、3 的 Z 轴两个方向视图（with_height）
+
+**回环匹配图**
+
+![Field — revisit matching — L27 skip 0–3 — height kept consistent](images/optimization_l27/height/field_revisit_all.png)
+四张回环匹配图按 2×2 拼接：左上 skip 0、右上 skip 1、左下 skip 2、右下 skip 3（with_height）
 
 > 对比 §2.1.1 可见：默认图中的“分层”是 z 漂移造成的；打开 `with_height` 后，同样的单层场景被压成单层，但回环/触发/final 接受边与默认一致，顶视图不再变形——这是把高度约束放到 final 回环接受之后的结果。
 
