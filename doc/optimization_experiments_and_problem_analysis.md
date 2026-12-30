@@ -59,8 +59,6 @@
 ![Forward ground slope and front-end vertical travel over time](images/optimization_l27/problem/01_forward_slope_and_vertical_travel.png)
 图中蓝色线条是数据集 LibraryF 中的俯仰角统计，紫色线条是前端 LIO 点云匹配计算得到的Z轴高度。
 
-**Field 数据集（同样的统计口径）**
-
 ![Field — forward ground slope and front-end vertical travel over time](images/optimization_l27/problem/01b_field_forward_slope_and_vertical_travel.png)
 图中蓝色线条是 field 数据集中的俯仰角统计（前向地面坡度），紫色线条是前端 LIO 计算得到的 Z 轴高度。
 
@@ -147,38 +145,32 @@ L27 中该选项的实现语义：
 
 ### 2.2.1 无法回环是由于大部分只有前雷达有效，导致物体特征减少
 
-先看两个数据集的雷达帧实际情况（统计与图 03–05）：
+下面只给出两个数据集的前后雷达发布统计图：横坐标是雷达帧序号（从 0 开始），纵坐标是该帧**前雷达 + 后雷达点云的 ring 数**（堆叠柱状，蓝色 = 前雷达 rings，橙色 = 后雷达 rings）。前后组各最多 96 条 ring，合计最多 192 条；某种颜色变短或消失，表示该组该帧缺线或未发布。
 
-**帧时长统计图**
+**LibraryF 数据集**
 
-![How long one incoming scan batch covers](images/optimization_l27/problem/03_scan_batch_duration.png)
+![LibraryF — front and rear radar rings per frame](images/optimization_l27/problem/06_front_rear_rings_libraryf.png)
+图：LibraryF 每帧的前雷达（蓝）+ 后雷达（橙）ring 数；横轴为雷达帧序号，纵轴为 ring 数。
 
-*How long one incoming scan batch covers. Most batches cover about 0.1 s; 427 batches contain both front and rear groups joined together and cover about 0.2 s.*
+- LibraryF 共 **11,098 帧**，前雷达在每一帧都有数据（10,074 帧为完整 96 线，1,024 帧少于 96 线）。
+- **后雷达只在第 0–1,713 帧出现（1,487 帧，其中 63 帧少于 96 线）**；从第 1,714 帧到 10,997 帧共 **9,384 帧（约 84.5%）完全没有后雷达数据**，只剩前雷达。
+- 也就是说，LibraryF 只有最开始约 1 分钟有前后双雷达视野，后面大部分时间实际上是单向前雷达建图；前雷达自身也存在 1,024 帧缺线。
 
-**ring 线数统计图**（对数纵轴）
+**Field 数据集**
 
-![How many scan lines one batch reports](images/optimization_l27/problem/04_scan_lines_per_batch.png)
+![Field — front and rear radar rings per frame](images/optimization_l27/problem/07_front_rear_rings_field.png)
+图：Field 每帧的前雷达（蓝）+ 后雷达（橙）ring 数；横轴为雷达帧序号，纵轴为 ring 数。
 
-*How many scan lines one batch reports. 8,617 batches contain the complete front group (96 lines); 1,394 contain both groups (192 lines); 994 front-only batches have missing lines (984 report 91–95 lines; 10 fewer than 91).*
+- Field 共 **3,575 帧**，前雷达每帧都有数据（2,329 帧为完整 96 线，1,246 帧少于 96 线）。
+- 后雷达在 **3,044 帧**出现；另有 **531 帧（约 14.9%）只有前雷达**，且都是分散的单帧掉线（不是整段缺失）。
+- 3,044 个前后组帧中，只有 1,963 帧是完整 192 线，**1,081 帧存在缺线**；后雷达出现时也有 77 帧少于 96 线。也就是说 Field 的后雷达大部分时间在线，但发布不稳定、频繁缺线或单帧丢失。
 
-**前后雷达发布统计图**
+**为什么这会导致回环困难：**
 
-![How the front and rear scan groups appear in the recording](images/optimization_l27/problem/05_front_rear_publication.png)
-
-*How the front and rear scan groups appear in the recording. Top-left: what arrives each minute; top-right: front-only vs front+rear batches; bottom-left: missing scan lines in combined batches; bottom-right: group durations in about 0.1 s vs about 0.2 s batches.*
-
-统计事实：
-
-- **LibraryF（11,098 帧）**：9,611 帧仅前组，1,487 帧含前后两组，0 帧仅后组。前后两组只在前 3 分钟同时出现，之后全部只剩前组；9,611 个前组独有批次中有 994 帧缺线（984 帧为 91–95 线，10 帧少于 91 线）。前后同帧的 1,487 帧中，1,394 帧完整，63 帧缺后组线，30 帧缺前组线。
-- **Field（3,575 帧）**：3,044 帧含前后两组，531 帧仅前组（约 14.9%），0 帧仅后组；在 3,044 个含前后组帧中只有 1,963 帧为完整 192 线，**1,081 帧线数不全**（大量为 188–191 线）。另有 1,270 帧（约 35.5%）的覆盖时长超过 150 ms（约 200 ms）。也就是说 Field 的后组大部分时间在线，但仍会间歇性缺失/缺线，且前后组拼成 200 ms 帧的比例很高。
-- **帧时长/拼帧**：LibraryF 中位 99.4 ms、p99 203.1 ms、最大 203.2 ms；427 帧为约 0.2 s 的前后拼接（这些长帧中，后组中位覆盖 172.6 ms / 67,274 点，前组 99.9 ms / 38,201 点，后组约等于两次扫描拼在一起）。
-
-**这为什么会直接导致回环困难：**
-
-1. **视野和几何约束变少。** 只有前组时，缺少后方/侧后方的结构观测；而“后组缺线/缺帧”进一步减少稳定平面、墙体交界和角点。回环候选需要足够多、分布足够开的稳定特征来支撑 NDT 初配准与 GICP 精配准；只剩单向雷达时，同样的位置可能没有足够重叠的几何，导致候选进不了队列或在最终验证中被淘汰。
-2. **跳帧会进一步减少可用观测。** skip 越大，用于匹配的更新越稀疏：Field skip 2（every 3rd scan）最终没有接受任何回环，首尾距离 7.26 m；LibraryF 的 final 新增接受边也随 skip 变化（9 / 14 / 12 / 6），并不是抽帧越多越稳。对嵌入式设备来说跳帧能降算力，但代价是回环候选和重叠更容易不足，因此需要更鲁棒的多帧验证，而不是降低门槛硬接受。
-3. **后组缺失不是简单的“少一半点”。** 前后组还常有不同时间覆盖/线数；同一个 100 ms 窗口内，某个组的点可能跨到另一个窗口，造成运动畸变、时间错配和匹配质量下降。没有后组时，单靠前组的结构分布更偏向一侧，容易在长廊/拐角出现方向性退化，回环更少。
-4. **平台约束下的取舍。** RK3588 等平台算力有限，不能通过大规模表面特征提取来弥补视野/线数缺失；可行的是把有限观测下的回环识别做稳：多帧队列、严格几何门限、多假设与最终复核，避免把错误候选当真，同时尽量保留可通过验证的回环。缺少前后双视野带来的信息损失无法被算法“无中生有”，只能通过更鲁棒的验证与优化减少错误。
+1. **视野与几何约束变少。** 只有前组时，缺少后方/侧后方的结构观测；后组缺线/缺帧又进一步减少稳定平面、墙体交界和角点。回环候选需要足够多、分布足够开的稳定特征来支撑 NDT 初配准与 GICP 精配准；只剩单向雷达时，同一位置可能没有足够重叠的几何，候选进不了队列或在最终验证中被淘汰。
+2. **跳帧会进一步减少可用观测。** skip 越大，用于匹配的更新越稀疏：Field skip 2（every 3rd scan）最终没有接受任何回环，首尾距离 7.26 m；LibraryF 的 final 新增接受边也随 skip 变化（9 / 14 / 12 / 6），并不是抽帧越多越稳。跳帧能降低嵌入式平台的算力压力，但代价是回环候选与重叠更容易不足，因此需要更鲁棒的多帧验证，而不是降低门槛硬接受。
+3. **后组缺失不只是“少一半点”。** 后组缺线/掉帧会改变该帧点云的分布与时间覆盖；某组点跨越不同扫描窗口时还会带来运动畸变和匹配质量下降。只剩前组时，结构分布更偏向一侧，容易在长廊/拐角出现方向性退化，回环更少。
+4. **平台约束下的取舍。** RK3588 等平台算力有限，无法通过大规模表面特征提取弥补视野/线数缺失；可行的是把有限观测下的回环识别做稳：多帧队列、严格几何门限、多假设与最终复核，避免把错误候选当真，同时尽量保留可通过验证的回环。缺少前后双视野带来的信息损失无法被算法“无中生有”，只能通过更鲁棒的验证与优化减少错误。
 
 ### 2.2.2 错误的回环在优化时会强行扭曲地图，导致墙壁弯曲，点云帧无法对齐等问题
 
