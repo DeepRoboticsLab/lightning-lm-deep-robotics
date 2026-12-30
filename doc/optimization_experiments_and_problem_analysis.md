@@ -234,11 +234,85 @@ L27 在 L26 基础上新增**可选的**高度一致单层模式；`with_height:
 
 ---
 
-# 4 数据、局限与复现
+# 4 复现与局限
 
-- **运行环境**：WSL Ubuntu 22.04，空目录 fresh clone L27（`7ec74be`），`scripts/build.sh` 从零编译（4 min 10 s）；运行使用 README 标准的 `ros2 run lightning run_slam_offline --config ... --input_bag ... --map_path ...`，清空 `LIGHTNING_*` 环境变量。
+## 4.1 构建
+
+在工作站上按 README §1 构建（Ubuntu 22.04 / ROS 2 Humble）：
+
+```bash
+cd ~/lightning-lm
+source /opt/ros/humble/setup.bash
+bash scripts/install_dep.sh
+bash scripts/build.sh
+source scripts/setup.bash
+ros2 pkg executables lightning
+```
+
+Ubuntu 20.04 将 ROS setup 行换成 `source /opt/ros/foxy/setup.bash`；机器人端构建使用 `scripts/build_robot.sh`。
+
+## 4.2 设置配置与数据路径
+
+按 README §2，在每个建图终端中设置：
+
+```bash
+cd ~/lightning-lm
+source scripts/setup.bash
+export CONFIG="$PWD/config/m20_pro.yaml"   # Lite3 EDU / Mid360 使用 config/mid360.yaml
+export BAG="/absolute/path/to/recording"
+export MAP="$PWD/data/my_map"
+```
+
+`BAG` 可以是 SQLite bag 目录或 `.db3` 文件；建图时 `MAP` 应使用新的空目录。本文 16 次离线运行使用 `system.with_ui: false` 的无界面配置；需要 Pangolin 查看时，按 README 复制 preset 并把 `system.with_ui` 改为 `true`。
+
+## 4.3 离线建图
+
+按 README §3.1：
+
+```bash
+cd ~/lightning-lm
+ros2 run lightning run_slam_offline \
+  --config "$CONFIG" --input_bag "$BAG" --map_path "$MAP"
+```
+
+运行完成后程序保存地图、打印 `map saved` 并关闭 viewer；非空地图目录不会被覆盖。
+
+## 4.4 在线建图
+
+按 README §3.2，终端 1 启动在线建图：
+
+```bash
+cd ~/lightning-lm
+source scripts/setup.bash
+export CONFIG="$PWD/config/m20_pro.yaml"
+ros2 run lightning run_slam_online --config "$CONFIG"
+```
+
+终端 2 回放录制数据：
+
+```bash
+cd ~/lightning-lm
+source scripts/setup.bash
+export BAG="/absolute/path/to/recording"
+ros2 bag play "$BAG" --rate 1.0
+```
+
+回放结束后，在终端 2 显式保存地图：
+
+```bash
+ros2 service call /lightning/save_map lightning/srv/SaveMap "{map_id: online_map}"
+```
+
+等待 `response: 0`，再在终端 1 按 Ctrl+C；地图保存在在线建图进程工作目录的 `data/online_map/` 下。每次运行使用新的 `map_id`；在线建图必须显式保存。
+
+## 4.5 本文实验环境、配置与指标
+
+- **运行环境**：WSL Ubuntu 22.04，空目录 fresh clone L27（`7ec74be`），`scripts/build.sh` 从零编译（4 min 10 s）；清空 `LIGHTNING_*` 环境变量。
 - **配置**：`{libraryf,field}_skip{0..3}_{base,height}.yaml`；base 与 height 仅 `loop_closing.with_height` 不同，均 `system.with_ui: false`。所有 16 次运行的 stdout/stderr/console/details 日志、汇总表随图件包提供（`design_v1_L27_figures.zip`）。
 - **指标定义**：`z 1st percentile` 为整张导出地图点云高度的 1% 分位；`height spread` 用高度标准差；首尾距离是轨迹起点到终点的三维距离，仅作一致性参考（LibraryF 的首尾不一定在同一物理位置）。
+
+## 4.6 局限
+
 - **局限**：
   - 无 surveyed ground truth，本文以回环决策一致、顶视图足迹、高度分布和首尾距离作客观检查，不等同于绝对几何精度；
   - LibraryF 的 z 漂移来自前端角度/姿态误差，L27 的高度一致性是最终成图约束，不是对漂移根因的修复；
