@@ -64,6 +64,10 @@ class LoopClosing {
     void RunFinalOptimization();
     void RunSurfaceFinal();
     void RunRejectedQueueFinal();
+    /// Apply the optional height-consistency constraint AFTER all loop acceptance
+    /// and final loop optimization have finished with the default (unconstrained)
+    /// loop geometry. This keeps loop detection/validation independent of z=0.
+    void ApplyHeightConsistency();
     void RunOnlineWindowOptimization(int trigger_id, size_t new_edge_start = 0, bool do_outlier = false);
 
     /// 如果检测到新地回环并发生了优化，则调用回调
@@ -105,6 +109,16 @@ class LoopClosing {
 
     std::vector<std::shared_ptr<miao::VertexSE3>> kf_vert_;
     std::vector<std::shared_ptr<miao::EdgeSE3>> edge_loops_;
+
+    // Loop edges accepted by RunRejectedQueueFinal(), kept for the optional
+    // post-final height-consistency solve (they live in its local optimizer).
+    struct HeightFinalLoopEdge {
+        int a = -1;
+        int q = -1;
+        SE3 measurement;
+        Mat6d information = Mat6d::Identity();
+    };
+    std::vector<HeightFinalLoopEdge> final_queue_height_edges_;
 
     LoopClosedCallback loop_cb_;
 

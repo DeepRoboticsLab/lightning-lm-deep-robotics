@@ -1143,6 +1143,7 @@ void LoopClosing::RunSurfaceFinal() {
 }
 
 void LoopClosing::RunRejectedQueueFinal() {
+    final_queue_height_edges_.clear();
     const int n = static_cast<int>(all_keyframes_.size());
     LOG(INFO) << "FINAL_QUEUE_VERIFY start kfs=" << n
               << " queue_records=" << scheme_queue_records_.size()
@@ -2006,6 +2007,16 @@ void LoopClosing::RunRejectedQueueFinal() {
         max_t = std::max(max_t, d.translation().norm());
         max_r = std::max(max_r, d.so3().log().norm() * 180.0 / M_PI);
     }
+    if (options_.with_height_) {
+        final_queue_height_edges_.clear();
+        for (const auto& rec : final_weight_edges) {
+            HeightFinalLoopEdge e;
+            e.a = rec.a; e.q = rec.q;
+            e.measurement = rec.e->GetMeasurement();
+            e.information = rec.e->Information();
+            final_queue_height_edges_.push_back(e);
+        }
+    }
     const bool changed = accepted_queues_n > 0;
     if (changed) {
         for (int i = 0; i < n; ++i) {
@@ -2072,16 +2083,8 @@ void LoopClosing::RunOnlineWindowOptimization(int trigger_id, size_t new_edge_st
             ++active_motion;
         }
     }
-    if (options_.with_height_) {
-        for (int id = free_start; id <= free_end; ++id) {
-            if (!wverts[id]) continue;
-            auto e = std::make_shared<miao::EdgeHeightPrior>();
-            e->SetVertex(0, wverts[id]);
-            e->SetMeasurement(0);
-            e->SetInformation(Mat1d::Identity() * 1.0 / (options_.height_noise_ * options_.height_noise_));
-            win_opt->AddEdge(e);
-        }
-    }
+    // with_height is deliberately NOT applied to loop/window geometry. It is
+    // solved once after all loop acceptance in ApplyHeightConsistency().
 
     int active_loops = 0, skipped_fixed_loops = 0;
     std::vector<std::shared_ptr<miao::EdgeSE3>> win_loop_edges(edge_loops_.size(), nullptr);
@@ -2277,14 +2280,108 @@ void LoopClosing::RunOnlineWindowOptimization(int trigger_id, size_t new_edge_st
               << " max_trans=" << max_trans << " max_rot_deg=" << max_rot;
 }
 
+void LoopClosing::ApplyHeightConsistency() {
+    if (!options_.with_height_ || all_keyframes_.size() < 2) return;
+    const int n = static_cast<int>(all_keyframes_.size());
+    miao::OptimizerConfig oc(miao::AlgorithmType::LEVENBERG_MARQUARDT,
+                             miao::LinearSolverType::LINEAR_SOLVER_SPARSE_EIGEN, false);
+    oc.incremental_mode_ = false;
+    oc.parallel_ = false;
+    auto opt = miao::SetupOptimizer<6, 3>(oc);
+    std::vector<std::shared_ptr<miao::VertexSE3>> verts(n);
+    for (int i = 0; i < n; ++i) {
+        auto v = std::make_shared<miao::VertexSE3>();
+        v->SetId(i);
+        v->SetEstimate(all_keyframes_[i]->GetOptPose());
+        if (i == 0) v->SetFixed(true);
+        opt->AddVertex(v);
+        verts[i] = v;
+    }
+    int motion_n = 0, online_loop_n = 0, stored_loop_n = 0, height_n = 0;
+    for (int i = 1; i < n; ++i) {
+        auto e = std::make_shared<miao::EdgeSE3>();
+        e->SetVertex(0, verts[i - 1]);
+        e->SetVertex(1, verts[i]);
+        e->SetMeasurement(all_keyframes_[i - 1]->GetLIOPose().inverse() * all_keyframes_[i]->GetLIOPose());
+        e->SetInformation(info_motion_);
+        opt->AddEdge(e);
+        ++motion_n;
+    }
+    // Online-accepted (and, in the generic final path, final-accepted) loop edges.
+    for (const auto& le : edge_loops_) {
+        if (!le || le->Level() != 0) continue;
+        const int a = static_cast<int>(le->GetVertex(0)->GetId());
+        const int q = static_cast<int>(le->GetVertex(1)->GetId());
+        if (a < 0 || q < 0 || a >= n || q >= n) continue;
+        auto e = std::make_shared<miao::EdgeSE3>();
+        e->SetVertex(0, verts[a]);
+        e->SetVertex(1, verts[q]);
+        e->SetMeasurement(le->GetMeasurement());
+        e->SetInformation(le->Information());
+        auto rk = std::make_shared<miao::RobustKernelCauchy>();
+        rk->SetDelta(options_.rk_loop_th_);
+        e->SetRobustKernel(rk);
+        opt->AddEdge(e);
+        ++online_loop_n;
+    }
+    // Final-queue accepted edges (stored with their final IRLS information).
+    for (const auto& fe : final_queue_height_edges_) {
+        if (fe.a < 0 || fe.q < 0 || fe.a >= n || fe.q >= n) continue;
+        auto e = std::make_shared<miao::EdgeSE3>();
+        e->SetVertex(0, verts[fe.a]);
+        e->SetVertex(1, verts[fe.q]);
+        e->SetMeasurement(fe.measurement);
+        e->SetInformation(fe.information);
+        opt->AddEdge(e);
+        ++stored_loop_n;
+    }
+    // Same absolute z=0 prior as before, but now applied only after all loop
+    // acceptance and final loop optimization completed.
+    const double height_info = 1.0 / (options_.height_noise_ * options_.height_noise_);
+    for (int i = 1; i < n; ++i) {
+        auto e = std::make_shared<miao::EdgeHeightPrior>();
+        e->SetVertex(0, verts[i]);
+        e->SetMeasurement(0);
+        e->SetInformation(Mat1d::Identity() * height_info);
+        opt->AddEdge(e);
+        ++height_n;
+    }
+    std::vector<SE3> before(n);
+    for (int i = 0; i < n; ++i) before[i] = all_keyframes_[i]->GetOptPose();
+    opt->InitializeOptimization();
+    opt->SetVerbose(false);
+    const int ret = opt->Optimize(100);
+    double max_t = 0.0, max_r = 0.0, sum_t = 0.0;
+    for (int i = 0; i < n; ++i) {
+        const SE3 p = verts[i]->Estimate();
+        const SE3 d = before[i].inverse() * p;
+        max_t = std::max(max_t, d.translation().norm());
+        max_r = std::max(max_r, d.so3().log().norm() * 180.0 / M_PI);
+        sum_t += d.translation().norm();
+        all_keyframes_[i]->SetOptPose(p);
+        if (i < static_cast<int>(kf_vert_.size()) && kf_vert_[i]) kf_vert_[i]->SetEstimate(p);
+        if (optimizer_) {
+            if (auto ov = std::dynamic_pointer_cast<miao::VertexSE3>(optimizer_->GetVertex(i))) ov->SetEstimate(p);
+        }
+    }
+    LOG(INFO) << "HEIGHT_FINAL done ret=" << ret << " kfs=" << n
+              << " motion_edges=" << motion_n << " online_loops=" << online_loop_n
+              << " final_loops=" << stored_loop_n << " height_priors=" << height_n
+              << " height_noise=" << options_.height_noise_
+              << " mean_shift_t=" << (sum_t / std::max(1, n))
+              << " max_shift_t=" << max_t << " max_shift_r_deg=" << max_r;
+}
+
 void LoopClosing::RunFinalOptimization() {
     if (!final_opt_enabled_ || !scheme_enabled_) return;
     if (final_queue_verify_enabled_) {
         RunRejectedQueueFinal();
+        if (options_.with_height_) ApplyHeightConsistency();
         return;
     }
     if (final_surface_enabled_) {
         RunSurfaceFinal();
+        if (options_.with_height_) ApplyHeightConsistency();
         return;
     }
     if (kf_vert_.empty() || kf_vert_.size() != all_keyframes_.size()) {
@@ -2433,6 +2530,7 @@ void LoopClosing::RunFinalOptimization() {
               << " max_shift_t=" << max_t
               << " mean_shift_r_deg=" << (sum_r / std::max<size_t>(1, kf_vert_.size()))
               << " max_shift_r_deg=" << max_r;
+    if (options_.with_height_) ApplyHeightConsistency();
 }
 
 void LoopClosing::PoseOptimization() {
@@ -2461,14 +2559,10 @@ void LoopClosing::PoseOptimization() {
         }
     }
 
-    if (options_.with_height_) {
-        /// 高度约束
-        auto e = std::make_shared<miao::EdgeHeightPrior>();
-        e->SetVertex(0, v);
-        e->SetMeasurement(0);
-        e->SetInformation(Mat1d::Identity() * 1.0 / (options_.height_noise_ * options_.height_noise_));
-        optimizer_->AddEdge(e);
-    }
+    // with_height is intentionally decoupled from online loop geometry: the
+    // online pose graph and loop acceptance use the same geometry as the default
+    // L26 mode. Height consistency is enforced in ApplyHeightConsistency() after
+    // final loop acceptance (see RunFinalOptimization()).
 
     /// 回环的约束
     const size_t loop_edge_start = edge_loops_.size();
