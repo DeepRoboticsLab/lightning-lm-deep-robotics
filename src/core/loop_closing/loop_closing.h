@@ -100,7 +100,7 @@ class LoopClosing {
 
     AsyncMessageProcess<Keyframe::Ptr> kf_thread_;
     bool kf_thread_started_ = false;
-    bool async_loop_ = true;   // L26 default: offline runs HandleKF in kf_thread_
+    bool async_loop_ = true;   // L27 default: offline runs HandleKF in kf_thread_
 
     std::shared_ptr<miao::Optimizer> optimizer_ = nullptr;
 

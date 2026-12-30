@@ -42,7 +42,7 @@ bool SlamSystem::Init(const std::string& yaml_path) {
     options_.step_on_kf_ = yaml["system"]["step_on_kf"].as<bool>();
     if (yaml["fasterlio"]["lidar_type"].as<int>() == 3) {
         FrameResequenceOptions split_options;
-        // L26 default for M20: B4 tail-trim mode. Env override kept for diagnostics.
+        // L27 default for M20: B4 tail-trim mode. Env override kept for diagnostics.
         split_options.trim_prev_tail = true;
         if (const char* mode = std::getenv("LIGHTNING_FRAME_MODE")) {
             const std::string m(mode);

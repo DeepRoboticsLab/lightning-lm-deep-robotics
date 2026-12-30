@@ -39,11 +39,11 @@ void LoopClosing::Init(const std::string yaml_path) {
     miao::OptimizerConfig config(miao::AlgorithmType::LEVENBERG_MARQUARDT,
                                  miao::LinearSolverType::LINEAR_SOLVER_SPARSE_EIGEN, false);
     config.incremental_mode_ = true;
-    config.parallel_ = false;  // L26 default: serial miao for async loop closing
+    config.parallel_ = false;  // L27 default: serial miao for async loop closing
     if (const char* v = std::getenv("LIGHTNING_MIAO_PARALLEL")) {
         config.parallel_ = (std::atoi(v) != 0);
     }
-    LOG(INFO) << "miao parallel_=" << config.parallel_ << " (default L26=false; env override allowed)";
+    LOG(INFO) << "miao parallel_=" << config.parallel_ << " (default L27=false; env override allowed)";
     optimizer_ = miao::SetupOptimizer<6, 3>(config);
 
     info_motion_.setIdentity();
@@ -1194,7 +1194,7 @@ void LoopClosing::RunRejectedQueueFinal() {
         return;
     }
     rejected_queue_final::Settings cfg;
-    // L26 final-queue validation defaults (single source of truth; env override allowed).
+    // L27 final-queue validation defaults (single source of truth; env override allowed).
     cfg.min_inlier_ratio = 0.34;
     cfg.max_median = 0.25;
     cfg.max_p90 = 0.80;
@@ -2561,7 +2561,7 @@ void LoopClosing::PoseOptimization() {
 
     // with_height is intentionally decoupled from online loop geometry: the
     // online pose graph and loop acceptance use the same geometry as the default
-    // L26 mode. Height consistency is enforced in ApplyHeightConsistency() after
+    // L27 mode. Height consistency is enforced in ApplyHeightConsistency() after
     // final loop acceptance (see RunFinalOptimization()).
 
     /// 回环的约束
