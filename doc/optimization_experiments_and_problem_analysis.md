@@ -308,7 +308,7 @@ ros2 service call /lightning/save_map lightning/srv/SaveMap "{map_id: online_map
 ## 4.5 本文实验环境、配置与指标
 
 - **运行环境**：WSL Ubuntu 22.04，空目录 fresh clone L27（`7ec74be`），`scripts/build.sh` 从零编译（4 min 10 s）；清空 `LIGHTNING_*` 环境变量。
-- **配置**：`{libraryf,field}_skip{0..3}_{base,height}.yaml`；base 与 height 仅 `loop_closing.with_height` 不同，均 `system.with_ui: false`。所有 16 次运行的 stdout/stderr/console/details 日志、汇总表随图件包提供（`design_v1_L27_figures.zip`）。
+- **配置与实验记录（本地分析目录，不在仓库）**：16 个配置 `{libraryf,field}_skip{0..3}_{base,height}.yaml` 保存在本地 `analysis/libraryf_20261223/design_v1_L27/configs/`；base 与 height 仅 `loop_closing.with_height` 不同，均 `system.with_ui: false`。16 次运行的 stdout/stderr/console/details 日志（`design_v1_L27/logs/`）、汇总表（`all_16_runs_summary.csv`、`l27_map_summary.csv`）及本地图件包 `analysis/libraryf_20261223/design_v1_L27_figures.zip` 均不在仓库中；该 zip 包含配置、汇总表与旧版图件，不包含 16 次运行日志。仓库仅包含本文档与 `doc/images/optimization_l27/` 下的图件。
 - **指标定义**：`z 1st percentile` 为整张导出地图点云高度的 1% 分位；`height spread` 用高度标准差；首尾距离是轨迹起点到终点的三维距离，仅作一致性参考（LibraryF 的首尾不一定在同一物理位置）。
 
 ## 4.6 局限
