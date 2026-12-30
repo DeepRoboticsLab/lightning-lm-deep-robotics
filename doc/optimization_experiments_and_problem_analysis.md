@@ -13,7 +13,7 @@
 1. **前后雷达未做硬件同步，导致雷达帧时长由100ms最多延长至200ms。** 对于 M20 型号机器狗的前后双雷达方案以100ms/帧(10Hz)的频率提供了前后的雷达点云视野，但是实际获取到的雷达帧是由前后两帧直接拼合而成，且拼合时间差不固定，最长帧达到200ms/帧。在实际点云建图中，往往是100ms点云帧消费100ms IMU 数据，但是对于目前10hz的200ms / 帧的点云数据需要消费的IMU数据会发生重叠问题。
 2. **后雷达发布不稳定。** 在两个数据集中，后雷达均出现了严重的断开情况。对于数据集 LibraryF 只有开始时一段时间有前后双雷达数据，后面大部分时间都是仅前雷达数据，这意味着建图时没有前后双视野数据，仅靠单向雷达往往会大大损失物体的前后点云信息，导致回环困难。
 
-因此，帧的“200 ms 拼接”“线数不全”“前后组覆盖不一致”是输入层事实，而不是某次匹配的偶然失败。M20 Pro 的 RK3588 等平台算力有限，无法依赖大规模表面特征提取去绕开这些问题；本方案选择**强化回环识别与验证**——用队列化触发、几何校验、确定性优化和最终队列复核，把可复用的场景约束用起来，而不是增加昂贵的表面特征或重前端。
+由于 M20 Pro 的 RK3588 等平台算力有限，无法依赖大规模表面特征提取去绕开这些问题；本方案选择**强化回环识别与验证**——用队列化触发、几何校验、确定性优化和最终队列复核，把可复用的场景约束用起来，而不是增加昂贵的表面特征或重前端。
 
 原始帧问题的统计图放在 **§2.2**（图 03–05）；分层/高度漂移的证据放在 **§2.1**（图 01–02）。
 
@@ -23,11 +23,8 @@
 
 以下全部来自 L27 版本对每个数据集、每个 skip、每种高度模式各运行一次数据展示，其中skip是指每隔多少帧取一帧用来建图，以减小在嵌入式设备的运算压力。
 
-回环匹配总图采用与建图效果图一致的 2×2 版式、图幅、标题层级与 Height (m) 色标；底部一行只保留四项标记图例。
 
-回环匹配图的读法：**蓝色白边圈** = 接收到的回环当前帧，**蓝色实线**直接连到该回环在历史轨迹中的 anchor（线端即 anchor 位置，不再画 anchor 标记）；**红色白边圈** = 被拒绝的回环当前帧，**红色虚线**连到它的候选 anchor。背景为按高度着色的彩色地图（色标 Height (m)）；图中不堆叠事件文字，只显示接收/拒绝数量。
-
-### LibraryF 数据集
+## 1.1  LibraryF 数据集
 
 ![Library hall — reconstructed area — L27 — default height handling](images/optimization_l27/default/libraryf_maps.png)
 四个图像分别是 L27 在 LibraryF 数据集上跳帧0、1、2、3的建图效果
@@ -35,46 +32,19 @@
 ![Library hall — side profiles in two viewing directions — L27 — default height handling](images/optimization_l27/default/libraryf_side_profiles.png)
 图像分别是 L27 在 LibraryF 数据集上跳帧0、1、2、3的 Z 轴两个方向视图
 
-**回环匹配（默认高度处理）**
-
 ![Library hall — revisit matching — L27 skip 0–3 — default height handling](images/optimization_l27/default/libraryf_revisit_all.png)
-四张回环匹配图按 2×2 拼接：左上 skip 0、右上 skip 1、左下 skip 2、右下 skip 3（默认高度处理）；蓝圈+蓝线为接收回环当前帧及对应 anchor，红圈+红虚线为被拒绝回环当前帧及候选 anchor；背景为按高度着色的地图
+四个图像分别是 L27 在 LibraryF 数据集上跳帧0、1、2、3的回环触发位姿图
 
-### field 数据集
+## 1.2 field 数据集
 ![Field — reconstructed area — L27 — default height handling](images/optimization_l27/default/field_maps.png)
 四个图像分别是 L27 在 field 数据集上跳帧0、1、2、3的建图效果
 
 ![Field — side profiles in two viewing directions — L27 — default height handling](images/optimization_l27/default/field_side_profiles.png)
 图像分别是 L27 在 field 数据集上跳帧0、1、2、3的 Z 轴两个方向视图
 
-**回环匹配（默认高度处理）**
-
 ![Field — revisit matching — L27 skip 0–3 — default height handling](images/optimization_l27/default/field_revisit_all.png)
-四张回环匹配图按 2×2 拼接：左上 skip 0、右上 skip 1、左下 skip 2、右下 skip 3（默认高度处理）；蓝圈+蓝线为接收回环当前帧及对应 anchor，红圈+红虚线为被拒绝回环当前帧及候选 anchor；背景为按高度着色的地图
+四个图像分别是 L27 在 field 数据集上跳帧0、1、2、3的回环触发位姿图。图3回环未识别是由于该数据集能够用于回环识别的长度较短，而这段时间恰好正处于回环检测冷却导致没有识别出来。
 
-
-### 结果数据
-
-| 数据集 | 设置 | triggers | online 接受 | final 新增接受边 | final 新增接受边（height） | z 1st percentile（默认 → height） | z 标准差（默认 → height） | 首尾距离（默认 → height） |
-|---|---|---:|---:|---:|---:|---:|---:|---:|
-| LibraryF | skip 0 | 12 | 6 | 9 | **9** | −7.68 → **−0.83 m** | 3.83 → **2.68 m** | 232.70 → **229.71 m** |
-| LibraryF | skip 1 | 16 | 5 | 14 | **14** | −7.45 → **−0.77 m** | 3.88 → **2.69 m** | 218.26 → 222.12 m |
-| LibraryF | skip 2 | 16 | 5 | 12 | **12** | −7.86 → **−0.83 m** | 3.93 → **2.67 m** | 228.76 → **228.35 m** |
-| LibraryF | skip 3 | 12 | 6 | 6 | **6** | −7.00 → **−0.75 m** | 3.30 → **2.65 m** | 223.06 → 223.36 m |
-| Field | skip 0 | 1 | 0 | 2 | **2** | −2.90 → **−0.76 m** | 3.15 → **2.26 m** | 0.92 → **0.83 m** |
-| Field | skip 1 | 1 | 0 | 3 | **3** | −3.07 → **−0.76 m** | 3.20 → **2.28 m** | 0.71 → **0.65 m** |
-| Field | skip 2 | 1 | 0 | 0 | **0** | −3.33 → **−0.78 m** | 4.09 → **2.24 m** | 7.26 → **1.22 m** |
-| Field | skip 3 | 1 | 0 | 3 | **3** | −4.01 → **−0.77 m** | 3.37 → **2.26 m** | 0.74 → **0.65 m** |
-
-要点：
-
-- **打开 height 后，回环决策与默认完全一致**：8 组的 triggers、online 接受、final 接受边、`FINAL_ADAPTIVE_Z` 逐项相同；因此回环匹配图中的接收/拒绝事件与 anchor 也与默认一致。height 模式的结果图见 **§2.1.2**。
-- **默认模式**下 LibraryF 的地面高度带约有 7–8 m 的漂移（1st percentile −7.86 ~ −7.00 m）；side profile 能看出地面带呈斜线/多层。
-- **height 模式**下 LibraryF 地面 1st percentile 收敛到 −0.83 ~ −0.75 m、高度标准差降到约 2.65–2.69 m；两个方向的 side profile 都变为平直的单层地面。Field 各设置也收成单层，并且顶视图足迹与默认一致。
-- **Field skip 2**：默认没有接受回环，首尾距离 7.26 m；height 模式保持同一回环集合（0 条），将环境压平（1st percentile −0.78 m，最低约 −5 m），首尾距离改善到 1.22 m。
-- 8 组中 6 组首尾距离更小或持平；LibraryF skip 1 / skip 3 分别略大 3.86 m（1.8%）/ 0.30 m（0.1%）。它们本就不是首尾闭合回环，回环网络与顶视图一致；需要客观看待这点小差异，不能只看 z 指标宣称全面更优。
-
----
 
 # 2 是什么导致现在的建图问题
 
@@ -84,16 +54,26 @@
 
 ### 2.1.1 原因分析
 
-LibraryF 是**单层**建图任务；但前端 LIO 的 z 估计从约 0 漂到约 −8.5 m。结合长时段的前向坡度估计（约 240–480 s 持续偏负 2.7–3.0°，见下图），该垂直位移是**雷达安装角度偏移/前端姿态误差引起的 z 漂移**，不是真实楼层变化。
+单纯的前端 LIO 的 z 估计从约 0 漂到约 −8.5 m。结合长时段的前向坡度估计（约 240–480 s 持续偏负 2.7–3.0°，见下图），Z轴的垂直位移是**雷达安装和标定角度偏移/前端姿态误差引起的 z 漂移**。
 
 ![Forward ground slope and front-end vertical travel over time](images/optimization_l27/problem/01_forward_slope_and_vertical_travel.png)
+图中蓝色线条是数据集 LibraryF 中的俯仰角统计，紫色线条是前端 LIO 点云匹配计算得到的Z轴高度。
 
-*Forward ground slope and front-end vertical travel over time. Both quantities use the same vertical scale and zero line (one major tick every 2 units; minor tick 1). Light blue: spread of the forward slope within 30 s (10–90%); dark blue: smoothed forward slope; purple: front-end vertical position.*
+**Field 数据集（同样的统计口径）**
+
+![Field — forward ground slope and front-end vertical travel over time](images/optimization_l27/problem/01b_field_forward_slope_and_vertical_travel.png)
+图中蓝色线条是 field 数据集中的俯仰角统计（前向地面坡度），紫色线条是前端 LIO 计算得到的 Z 轴高度。
+
+![Field — forward ground slope and front-end vertical position statistics](images/optimization_l27/problem/01c_field_pitch_lioz_statistics.png)
+统计汇总：左上为俯仰角随时间变化，右上为前端 Z 轴高度随时间变化，左下为俯仰角分布，右下为前端 Z 轴高度分布。
+
+Field 共 3,575 帧、时长 357.4 s；按与 LibraryF 相同的有效帧口径（地面拟合 inlier_ratio≥0.5、rms≤30 mm）保留 3,527 帧。俯仰角中位数 **0.28°**、p90 **1.19°**、p95 **1.52°**、最大值 **4.91°**（最小值 −16.41° 为少量离群帧，共享轴图中低于 −10° 的极值被裁剪显示）。前端 LIO Z 从 0 开始，约 110–120 s 升至约 +4.7 m，约 190 s 降至 −2.36 m，约 334 s 升至 +6.92 m，末端为 **+6.86 m**，全程范围 **9.28 m**。与 LibraryF 的长时段持续俯仰漂移不同，field 的俯仰角中位数很小，但前端 Z 仍有明显起伏和末端约 +6.86 m 的偏差；说明仅靠“俯仰角中位数小”并不能保证高度一致，仍需要回环与可选的 `with_height` 高度一致性处理。
+
 
 具体机制：
 
-1. **雷达安装角度偏差与前端姿态/IMU 积分误差。** 前后雷达的安装角/俯仰与 IMU 坐标系并非理想对准；前后帧还存在百毫秒级拼合。前端把这种系统性俯仰偏差积分成 z 方向的持续位移，同时把前向地面坡度估计成约 −2.7°～−3.0°。原始点云本身并没有两层地面；是前端位姿输出的 z 在漂。
-2. **误差随行程累积，而不是固定常数。** LibraryF 的重访/回环示例里，`q689–691 → a315` 的锚点与查询帧原始前端 z 差约 −4.51～−4.59 m；在单层任务里这是漂移，不是真实层高。单帧点云的三视图（约 370 s、32,353 点、92 条扫描线，见下图）也能看到局部垂直结构本身是存在的；问题出在多帧之间的位姿 z 没有落在同一水平面。
+1. **雷达安装和标定角度偏差与前端姿态/IMU 积分误差。** 前后雷达的安装角/俯仰与 IMU 坐标系并非理想对准；前后帧还存在百毫秒级拼合。前端把这种系统性俯仰偏差积分成 z 方向的持续位移，同时把前向地面坡度估计成约 −2.7°～−3.0°。原始点云本身并没有两层地面；是前端位姿输出的 z 在漂。
+2. **误差随行程累积，而不是固定常数。** 单帧点云的三视图（约 370 s、32,353 点、92 条扫描线，见下图）也能看到局部垂直结构本身是存在的；问题出在多帧之间的位姿 z 没有落在同一水平面。
 
 ![One raw scan seen along three directions](images/optimization_l27/problem/02_raw_scan_three_views.png)
 
