@@ -1,20 +1,17 @@
 # 优化方案：实验与问题分析
 
 版本：L27（分支/tag `L27`）  
-数据：LibraryF（11,098 帧）与 Field（3,575 帧），各含 skip 0–3 四个抽帧设置  
+数据：LibraryF（11,098 帧）与 field（3,575 帧），各含 skip 0–3 四个抽帧设置  
 
 ---
 
 # 0 问题定义与总体策略
 
-现有数据存在三类底层问题：前两类（拼帧、后雷达不稳定）只能通过更鲁棒的回环识别与验证缓解；第三类（俯仰/姿态偏差导致的 z 漂移）无法从根因消除，只能通过可选的 `with_height` 改善最终成图高度一致性。
+现有数据存在三类底层问题：前两类（拼帧/后雷达不稳定）只能通过更鲁棒的回环识别与验证缓解；第三类（俯仰/姿态导致的 z 漂移）无法从根因消除，只能通过可选的 with_height 改善最终成图高度一致性。
 
-1. **前后雷达未做硬件同步，导致雷达帧时长由 100 ms 最多延长至 200 ms。** 对于 M20 Pro 机器狗的前后双雷达方案，以 100 ms/帧（10 Hz）的频率提供前后点云视野；但实际获取到的雷达帧由前后两帧直接拼合而成，且拼合时间差不固定，最长达到 200 ms/帧。实际点云建图中，通常 100 ms 点云帧消费 100 ms IMU 数据；对于 10 Hz 的 200 ms/帧点云，需要消费的 IMU 数据会发生重叠。
-   - **对应设计（帧重组）：** 将点云排序、分离前后雷达、重新组合并按帧边界切分，交给 B4 前端处理（见 §3.1）。
-2. **后雷达发布不稳定。** 两个数据集中，后雷达均出现严重的不稳定：LibraryF 只有开始时一段时间有前后双雷达数据，之后大部分时间只剩前雷达，缺少前后双视野，损失前后点云信息，导致回环困难。
-   - **对应设计（回环队列）：** 采用长度为 3 的回环触发队列，只有时间上足够接近的候选关键帧才进入 NDT/GICP 几何验证、位姿求解与入图优化；final 阶段再用多帧一致性复核（见 §3.1）。
-3. **雷达点云俯仰角偏差与不稳定。** 俯仰/姿态误差会持续积累到前端 LIO 的 z 估计中，最终造成建图分层。
-   - **对应设计（高度一致性）：** 该问题无法从根因消除；单层成图可显式开启 `loop_closing.with_height: true`（见 §2.1.2），默认仍为 `false`。本方案的鲁棒回环主要降低错误约束造成的墙体扭曲，并不消除前端 z 漂移。
+1. **前后雷达未做硬件同步，导致雷达帧时长由100ms最多延长至200ms。** 对于 M20 型号机器狗的前后双雷达方案以100ms/帧(10 Hz)的频率提供了前后的雷达点云视野，但是实际获取到的雷达帧是由前后两帧直接拼合而成，且拼合时间差不固定，最长帧达到200ms/帧。在实际点云建图中，往往是100ms点云帧消费100ms IMU 数据，但是对于目前10 Hz的200ms / 帧的点云数据需要消费的IMU数据会发生重叠问题。`（对于这个问题，我设计了点云分割模块，将点云排序、分离前后雷达、重组、切割。）`
+2. **后雷达发布不稳定。** 在两个数据集中，后雷达均出现了严重的不稳定情况。对于数据集 LibraryF 只有开始时一段时间有前后双雷达数据，后面大部分时间都是仅前雷达数据，这意味着建图时没有前后双视野数据，仅靠单向雷达往往会大大损失物体的前后点云信息，导致回环困难。`（为解决这个问题，既需要识别到回环，又需要回环识别准确，因此设计了一个长度为3的队列，连续的可能是回环的关键帧才进行真正的位姿计算，回环判断，入图优化等操作）`
+3. **雷达点云俯仰角不稳定。** 俯仰角不稳定导致前端 LIO 对Z轴高度误差持续积累，从而导致建图出现分层现象。`（这个问题无法从前端根因消除，建议通过修改配置文件将 loop_closing.with_height 设为 true。当然，对于这个问题，我通过鲁棒回环优化了一部分，并没有开启该选项）`
 
 由于 M20 Pro 的 RK3588 等平台算力有限，无法依赖大规模表面特征提取去绕开这些问题；本方案选择**强化回环识别与验证**——用队列化触发、几何校验、确定性优化和最终队列复核，把可复用的场景约束用起来，而不是增加昂贵的表面特征或重前端。
 
@@ -22,33 +19,29 @@
 
 # 1 优化结果
 
-以下全部来自 L27 版本对每个数据集、每个 skip、每种高度模式各运行一次的数据展示。其中 skip 指每隔多少帧取一帧建图，以减小嵌入式设备的运算压力。
+以下全部来自 L27 版本对每个数据集、每个 skip、每种高度模式各运行一次数据展示，其中skip是指每隔多少帧取一帧用来建图，以减小在嵌入式设备的运算压力。
 
-以下 2×2 总图的子图顺序均为：左上 skip 0、右上 skip 1、左下 skip 2、右下 skip 3。
-
-回环匹配图的读法：**蓝色白边圆圈** = 接收回环的当前帧，**蓝色实线**连到该回环在历史轨迹中的 anchor；**红色白边圆圈** = 被拒绝回环的当前帧，**红色虚线**连到候选 anchor；背景为按高度着色的点云地图。
-
-## 1.1 LibraryF 数据集
+## 1.1  LibraryF 数据集
 
 ![Library hall — reconstructed area — L27 — default height handling](images/optimization_l27/default/libraryf_maps.png)
-四张子图分别是 L27 在 LibraryF 数据集上 skip 0、1、2、3 的建图效果
+四个图像分别是 L27 在 LibraryF 数据集上跳帧0、1、2、3的建图效果
 
 ![Library hall — side profiles in two viewing directions — L27 — default height handling](images/optimization_l27/default/libraryf_side_profiles.png)
-图像分别是 L27 在 LibraryF 数据集上 skip 0、1、2、3 的 Z 轴两个方向视图
+图像分别是 L27 在 LibraryF 数据集上跳帧0、1、2、3的 Z 轴两个方向视图
 
 ![Library hall — revisit matching — L27 skip 0–3 — default height handling](images/optimization_l27/default/libraryf_revisit_all.png)
-四张子图分别是 L27 在 LibraryF 数据集上 skip 0、1、2、3 的回环匹配图
+四个图像分别是 L27 在 LibraryF 数据集上跳帧0、1、2、3的回环触发位姿图
 
-## 1.2 Field 数据集
+## 1.2 field 数据集
 
 ![Field — reconstructed area — L27 — default height handling](images/optimization_l27/default/field_maps.png)
-四张子图分别是 L27 在 Field 数据集上 skip 0、1、2、3 的建图效果
+四个图像分别是 L27 在 field 数据集上跳帧0、1、2、3的建图效果
 
 ![Field — side profiles in two viewing directions — L27 — default height handling](images/optimization_l27/default/field_side_profiles.png)
-图像分别是 L27 在 Field 数据集上 skip 0、1、2、3 的 Z 轴两个方向视图
+图像分别是 L27 在 field 数据集上跳帧0、1、2、3的 Z 轴两个方向视图
 
 ![Field — revisit matching — L27 skip 0–3 — default height handling](images/optimization_l27/default/field_revisit_all.png)
-四张子图分别是 L27 在 Field 数据集上 skip 0、1、2、3 的回环匹配图。其中 **skip 2 子图（左下）** 回环未识别：skip 2 只形成 event 230 一个候选，最终复核置信度不足、平均重叠约 0.45，因此未接受；该数据集可用于回环的长度本身也较短。
+四个图像分别是 L27 在 field 数据集上跳帧0、1、2、3的回环触发位姿图。skip 2 子图（左下）回环未识别：skip 2 只形成 event 230 一个候选，最终复核置信度不足、平均重叠约 0.45，未接受；该数据集可用于回环的长度本身也较短。
 
 # 2 是什么导致现在的建图问题
 
@@ -58,19 +51,17 @@
 
 ### 2.1.1 原因分析
 
-单纯的前端 LIO 的 z 估计从约 0 漂到约 −8.5 m。结合长时段的前向坡度估计（约 240–480 s 总体偏负，前向坡度中位约 −2.5°、p10–p90 约 −3.8°～−0.2°，对应 tilt 中位约 2.9°；见下图），Z 轴的垂直位移是**雷达安装和标定角度偏移/前端姿态误差引起的 z 漂移**。
+单纯的前端 LIO 的 z 估计从约 0 漂到约 −8.5 m。结合长时段的前向坡度估计，Z轴的垂直位移是**雷达安装和标定角度偏移/前端姿态误差引起的 z 漂移**。
 
 ![Forward ground slope and front-end vertical travel over time](images/optimization_l27/problem/01_forward_slope_and_vertical_travel.png)
-图中蓝色线条是数据集 LibraryF 中的俯仰角统计，紫色线条是前端 LIO 点云匹配计算得到的 Z 轴高度。
+图中蓝色线条是数据集 LibraryF 中的俯仰角统计，紫色线条是前端 LIO 点云匹配计算得到的Z轴高度。
 
 ![Field — forward ground slope and front-end vertical travel over time](images/optimization_l27/problem/01b_field_forward_slope_and_vertical_travel.png)
-图中蓝色线条是 Field 数据集中的俯仰角统计（前向地面坡度），紫色线条是前端 LIO 计算得到的 Z 轴高度。
-
-Field 的俯仰角中位仅 0.28°、p95 为 1.52°，但前端 LIO z 仍在 −2.36～+6.92 m 间起伏（末端 +6.86 m）；说明 z 漂移不能只归因于俯仰中位数，仍需在成图阶段处理。
+图中蓝色线条是 field 数据集中的俯仰角统计（前向地面坡度），紫色线条是前端 LIO 计算得到的 Z 轴高度。
 
 具体机制：
 
-1. **雷达安装和标定角度偏差与前端姿态/IMU 积分误差。** 前后雷达的安装角/俯仰与 IMU 坐标系并非理想对准；前后帧还存在百毫秒级拼合。前端把这种系统性俯仰偏差积分成 z 方向的持续位移，表现为前向地面坡度整体偏负（240–480 s 中位约 −2.5°）。原始点云本身并没有两层地面；是前端位姿输出的 z 在漂。
+1. **雷达安装和标定角度偏差与前端姿态/IMU 积分误差。** 前后雷达的安装角/俯仰与 IMU 坐标系并非理想对准；前后帧还存在百毫秒级拼合。前端把这种系统性俯仰偏差积分成 z 方向的持续位移，同时使前向地面坡度中位约为 −2.5°。原始点云本身并没有两层地面；是前端位姿输出的 z 在漂。
 2. **误差随行程累积，而不是固定常数。** 单帧点云的三视图（约 370 s、32,353 点、92 条扫描线，见下图）也能看到局部垂直结构本身是存在的；问题出在多帧之间的位姿 z 没有落在同一水平面。
 
 ![One raw scan seen along three directions](images/optimization_l27/problem/02_raw_scan_three_views.png)
@@ -82,7 +73,7 @@ Field 的俯仰角中位仅 0.28°、p95 为 1.52°，但前端 LIO z 仍在 −
 
 ### 2.1.2 单层图（with_height）的使用
 
-如果我们只需要建立单层图以提升 Z 轴高度的一致性，在运行配置中把 `loop_closing.with_height` 设置为 `true` 即可：
+如果我们只需要建立单层图以提升Z轴高度的一致性，在运行配置中把 `loop_closing.with_height` 设置为 `true` 即可：
 
 ```yaml
 loop_closing:
@@ -100,24 +91,26 @@ L27 中该选项的实现语义：
 #### LibraryF 数据集（with_height: true）
 
 ![Library hall — reconstructed area — L27 — height kept consistent](images/optimization_l27/height/libraryf_maps.png)
-四张子图分别是 L27 在 LibraryF 数据集上 skip 0、1、2、3 的单层建图效果（with_height）
+四个图像分别是 L27 在 LibraryF 数据集上跳帧 0、1、2、3 的单层建图效果（with_height）
 
 ![Library hall — side profiles in two viewing directions — L27 — height kept consistent](images/optimization_l27/height/libraryf_side_profiles.png)
-图像分别是 L27 在 LibraryF 数据集上 skip 0、1、2、3 的 Z 轴两个方向视图（with_height）
+图像分别是 L27 在 LibraryF 数据集上跳帧 0、1、2、3 的 Z 轴两个方向视图（with_height）
 
 ![Library hall — revisit matching — L27 skip 0–3 — height kept consistent](images/optimization_l27/height/libraryf_revisit_all.png)
-四张子图分别是 L27 在 LibraryF 数据集上 skip 0、1、2、3 的回环匹配图（with_height）
+四个图像分别是 L27 在 LibraryF 数据集上跳帧 0、1、2、3 的回环匹配图（with_height）
 
-#### Field 数据集（with_height: true）
+#### field 数据集（with_height: true）
 
 ![Field — reconstructed area — L27 — height kept consistent](images/optimization_l27/height/field_maps.png)
-四张子图分别是 L27 在 Field 数据集上 skip 0、1、2、3 的单层建图效果（with_height）
+四个图像分别是 L27 在 field 数据集上跳帧 0、1、2、3 的单层建图效果（with_height）
 
 ![Field — side profiles in two viewing directions — L27 — height kept consistent](images/optimization_l27/height/field_side_profiles.png)
-图像分别是 L27 在 Field 数据集上 skip 0、1、2、3 的 Z 轴两个方向视图（with_height）
+图像分别是 L27 在 field 数据集上跳帧 0、1、2、3 的 Z 轴两个方向视图（with_height）
+
+**回环匹配图**
 
 ![Field — revisit matching — L27 skip 0–3 — height kept consistent](images/optimization_l27/height/field_revisit_all.png)
-四张子图分别是 L27 在 Field 数据集上 skip 0、1、2、3 的回环匹配图（with_height）
+图像分别是 L27 在 field 数据集上的回环匹配图（with_height）
 
 ---
 
@@ -143,24 +136,24 @@ L27 中该选项的实现语义：
 图：Field 每帧前雷达（上）与后雷达（下）的 ring 数镜像图。
 
 - Field 共 **3,575 帧**；前雷达每帧都有数据（2,329 帧为完整 96 线，1,246 帧少于 96 线）。
-- 后雷达在 **3,044 帧（85.1%）**出现，但下半轴橙色柱中散布着 **531 帧空白（14.9%）**；相邻缺失间隔中位约 4 帧，即后雷达经常发布几帧就掉一帧。后雷达出现时也有 77 帧少于 96 线，另有 1,081 帧前后组线数不全。
+- 后雷达在 **3,044 帧（85.1%）** 出现，但下半轴橙色柱中散布着 **531 帧空白（14.9%）**；相邻缺失间隔中位约 4 帧，即后雷达经常发布几帧就掉一帧。后雷达出现时也有 77 帧少于 96 线，另有 1,081 帧前后组线数不全。
 
 **为什么这会导致回环困难：**
 
-1. **前后视野时有时无，几何约束不稳定。** LibraryF 从第 1,714 帧后完全没有后雷达；Field 虽然 85.1% 的帧有后雷达，但相邻缺失间隔中位约 4 帧，且 1,081 帧缺线。回环候选需要足够多、分布足够开的稳定特征来支撑 NDT 初配准与 GICP 精配准；后雷达缺失/缺线帧不仅少了后方结构，前后点云分布也会突变。例如，经过一棵树时，前后雷达都在的帧可以获取较完整的点云，只有前雷达的帧只能看到树的前侧与侧面；走一段距离再回头时，缺失的背面点云会降低几何重叠，使回环匹配更困难。
+1. **前后视野时有时无，几何约束不稳定。** LibraryF 从第 1,714 帧后完全没有后雷达；Field 虽然 85.1% 的帧有后雷达，但相邻缺失间隔中位约 4 帧、且 1,081 帧缺线。回环候选需要足够多、分布足够开的稳定特征来支撑 NDT 初配准与 GICP 精配准；后雷达缺失/缺线帧不仅少了后方结构，前后点云分布也会突变。例如，当有前后雷达信息时，经过一棵树，可以完整地获取该树的点云信息；当只有前雷达时，只能获取到该树的前面和中间部分的点云信息；当走一段距离回头，由于缺失树后面的信息，回环判断就会变得困难。
 2. **跳帧会进一步减少可用观测。** skip 越大，用于匹配的更新越稀疏，跳帧能降低嵌入式平台的算力压力，但代价是回环候选与重叠更容易不足，因此需要更鲁棒的多帧验证，而不是降低门槛硬接受。
 3. **后组缺失不只是“少一半点”。** 后组整帧缺失或缺线会改变该帧点云的分布与时间覆盖；某组点跨越不同扫描窗口时还会带来运动畸变和匹配质量下降。只剩前组时，结构分布更偏向一侧，容易在长廊/拐角出现方向性退化，回环更少。
 4. **平台约束下的取舍。** RK3588 等平台算力有限，无法通过大规模表面特征提取弥补视野/线数缺失；可行的是把有限观测下的回环识别做稳：多帧队列、严格几何门限、多假设与最终复核，避免把错误候选当真，同时尽量保留可通过验证的回环。缺少前后双视野带来的信息损失无法被算法“无中生有”，只能通过更鲁棒的验证与优化减少错误。
 
 ### 2.2.2 错误的回环在优化时会强行扭曲地图，导致墙壁弯曲，帧之间的点云无法对齐等问题
 
+为避免错误的回环，我们采用长度为 3 的回环触发队列：短时间内积累到候选后才进入 NDT/GICP 几何验证和位姿求解；final 阶段再用多帧一致性复核。这样既避免单帧偶然相似造成误回环，也保留时间上足够接近的候选。
+
 回环边在图里是一个**很强的 6DoF 相对位姿约束**。错误回环一旦被接受，优化器不会知道它是错的：它会把误差分摊到整条轨迹/所有关键帧上，导致墙体被拉弯、同一面墙出现重复/错位、相邻点云帧对不齐；而原本正确的回环也会被错误的图结构牵连。常见来源：
 
 1. **相似但错误的位置（重复结构/单侧视野）。** 缺少后雷达时，可用特征减少，NDT/GICP 更容易在相似走廊、相似墙角处找到高重叠但错误的锚点；若仅凭重叠分数/初始残差接受，错误相对位姿会被写进图。
 2. **错误累积与“看起来合理”的弱约束。** 漂移大时，错误候选的相对位姿也可能给出不小的重叠和内点数；尤其当在线几何本身已被压变（例如旧版把高度先验放进 online），错误候选的残差被掩盖，可能被当作“可接受”的弱回环。之后每一次优化都会在多个关键帧上分摊这个错误，墙体弯曲和点云错位会累积放大。
 3. **即使拓扑正确，过大的校正也会造成局部扭曲。** 正确锚点但若跨越较大的漂移/角度差，单次大改正也可能让附近帧被拉弯；因此需要多帧一致性和校正量上限，并按队列逐个 trial，不接受就回滚。
-
-为避免错误回环，本方案采用长度为 3 的回环触发队列：短时间内积累到候选后才进入 NDT/GICP 几何验证和位姿求解；final 阶段再用多帧一致性复核。同时结合重叠度/内点/校正量门限与接受前 trial 回滚（见 §3.1），既避免单帧偶然相似造成误回环，也保留时间上足够接近的候选。
 
 ---
 
@@ -203,14 +196,14 @@ L26 在 L22 的 queue-loop 算法上不做回环判据改动，重点是把“�
    - 冷却：online 接受后 20 个 kf，拒绝/失败后 5 个 kf；
    - NDT 多尺度：30, 10, 5, 2, 1 m（coarse step 2.0、100 iters）；
    - 默认 async + serial、M20 B4、`with_height: false`；
-   - 启动流程沿用 README 标准命令：`source scripts/setup.bash` + `ros2 run lightning run_slam_offline --config ... --input_bag ... --map_path ...`，无专用运行脚本。
+   - 启动流程回归 README：`source scripts/setup.bash` + `ros2 run lightning run_slam_offline --config ... --input_bag ... --map_path ...`，无专用运行脚本。
 6. **final 队列验证与加权**
    - 在 final 阶段用多帧队列（连续 3 帧）验证 online 没有选中的候选：最多 12 个假设，含前 4 个空间锚点（半径 25 m），不做 local-NDT coarse 对齐；
    - 连续帧的 loop 隐含相对运动必须与原始 LIO 相对运动一致（`rel_dt ≤ 1.5 m`、`rel_dr ≤ 8°`；尾部可放宽到 4.5 m / 16.5°）；校正量也有上限（corr_t≤12 m、corr_r≤25°）；
    - 以重叠度、内点率、校正量排序/验收；final 新边先按队列单独 trial，接受则保留、否则回滚；
    - 固定 final 窗口 100 kf；接受后的新边做 IRLS 全权重再优化（ref χ²=20、2 次迭代、min weight 0.05）；
    - adaptive-Z：按 anchor/query 的高度差范围判断 single-level 或 multi-level；single-level 时把 **final 新边**的 z 平移权重置 0，多层的 z 平移权重保留。
-7. **验证结果（默认模式）**：LibraryF 的 final 新增接受边为 9 / 14 / 12 / 6，Field 为 2 / 3 / 0 / 3；默认高度模式无高度约束、保留完整 3D 估计。
+7. **验收结果（默认模式）**：LibraryF 的 final 新增接受边为 9 / 14 / 12 / 6，Field 为 2 / 3 / 0 / 3；默认高度模式无高度约束、保留完整 3D 估计。
 
 ## 3.2 L27：高度约束与回环几何解耦
 
@@ -252,4 +245,4 @@ L27 在 L26 基础上新增**可选的**高度一致单层模式；`with_height:
   - `with_height: true` 仍使用强绝对 z=0 先验，不适合真实多层/坡道任务；
   - 雷达帧的 200 ms 拼接、后组不稳定和缺线是输入事实，系统做兼容而非声称消除；
   - 默认 `with_height: false` 保留 L26 的完整 3D 结果；
-  - Field 的后组大部分时间在线，但存在 531 帧仅前组、1,081 帧前后组线数不全、1,270 帧覆盖时长 >150 ms（多为约 200 ms 拼接）；仍需要鲁棒回环和严格验证。
+  - field 的后组大部分时间在线，但存在 531 帧仅前组、1,081 帧前后组线数不全、1,270 帧约 200 ms 覆盖；仍需要鲁棒回环和严格验证。
