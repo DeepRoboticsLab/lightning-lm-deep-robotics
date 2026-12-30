@@ -1,5 +1,5 @@
 # M20 Pro / RoboSense — shared mapping and localization preset.
-# All six pose degrees of freedom remain unconstrained.
+# Full 3D front-end / loop geometry; with_height only adds a final height-consistency pass.
 common:
   sensor_qos: best_effort
   lidar_topic: /LIDAR/POINTS
@@ -64,7 +64,7 @@ loop_closing:
   closest_id_th: 20
   max_range: 60.0
   ndt_score_th: 0.6
-  with_height: false
+  with_height: true
   optimize_on_every_keyframe: true
 lidar_loc:
   enable_parking_static: true
