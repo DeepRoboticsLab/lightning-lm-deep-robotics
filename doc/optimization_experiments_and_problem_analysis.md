@@ -64,9 +64,9 @@
 1. **雷达安装和标定角度偏差与前端姿态/IMU 积分误差。** 前后雷达的安装角/俯仰与 IMU 坐标系并非理想对准；前后帧还存在百毫秒级拼合。前端把这种系统性俯仰偏差积分成 z 方向的持续位移，同时使前向地面坡度中位约为 −2.5°。原始点云本身并没有两层地面；是前端位姿输出的 z 在漂。
 2. **误差随行程累积，而不是固定常数。** 单帧点云的三视图（约 370 s、32,353 点、92 条扫描线，见下图）也能看到局部垂直结构本身是存在的；问题出在多帧之间的位姿 z 没有落在同一水平面。
 
-![One raw scan seen along three directions](images/optimization_l27/problem/02_raw_scan_three_views.png)
+![单帧原始点云沿三个方向的视图](images/optimization_l27/problem/02_raw_scan_three_views.png)
 
-*One raw scan seen along three directions (about 370 s; 32,353 points; 92 scan lines). Left: looking along X (Y–Z); middle: looking along Y (X–Z); right: looking along Z (X–Y). Colour indicates height relative to the sensor.*
+*单帧原始点云的三视图（约 370 s；32,353 点；92 条扫描线）。左：沿 X 方向观察（Y–Z 平面）；中：沿 Y 方向观察（X–Z 平面）；右：沿 Z 方向观察（X–Y 平面）。颜色表示点相对传感器的高度。*
 
 3. **为什么前端 z 漂移会变成“分层地图”。** 默认方案保留完整 3D 位姿图：motion/回环边是 6DoF 相对约束，z 与 pitch/roll、x/y 相互耦合。z 漂移没有被完全约束时，回环之前/之后的关键帧位姿会落在不同的高度上；叠加到一起后，side profile 上呈现出上下错开的“多层”地面带，而实际物理地面只有一层。
 4. **这不是改回环参数能真正修复的。** 它属于前端角度误差/姿态估计问题，不在回环识别层；本方案不调整外参标定、不靠大量表面特征去硬拉平前端，而是在此基础上保证回环识别鲁棒，并把“最终成图高度一致”作为一个可选的显式后处理目标。
