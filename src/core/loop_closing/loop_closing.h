@@ -96,7 +96,7 @@ class LoopClosing {
 
     AsyncMessageProcess<Keyframe::Ptr> kf_thread_;
     bool kf_thread_started_ = false;
-    bool async_loop_ = false;  // offline can also run HandleKF in kf_thread_ (LIGHTNING_LOOP_ASYNC=1)
+    bool async_loop_ = true;   // L26 default: offline runs HandleKF in kf_thread_
 
     std::shared_ptr<miao::Optimizer> optimizer_ = nullptr;
 
@@ -139,36 +139,36 @@ class LoopClosing {
         int chosen_q = -1;
         int accepted_edges = 0;
     };
-    bool scheme_enabled_ = false;
+    bool scheme_enabled_ = true;
     int scheme_queue_len_ = 3;
-    int scheme_cooldown_kf_ = 5;         // cooldown after ACCEPTED online loop
+    int scheme_cooldown_kf_ = 20;        // cooldown after ACCEPTED online loop
     int scheme_reject_cooldown_kf_ = 5;  // cooldown after anchor=0 or REJECTED trigger
     double scheme_span_thresh_ = 4.5;
     int scheme_min_anchor_age_ = 100;
     int scheme_min_anchor_gap_ = 10;
     double scheme_score_th_ = 0.6;
-    double scheme_gicp_inlier_ = 0.5;
-    double scheme_gicp_median_ = 0.25;
+    double scheme_gicp_inlier_ = 0.3;
+    double scheme_gicp_median_ = 0.5;
     double scheme_gicp_p90_ = 3.0;  // online GICP p90 gate (m); final has its own max_p90
     double scheme_chi2_th_ = 1.04;
     bool scheme_direct_top2_ = false;
     bool scheme_bypass_outlier_ = false;
-    bool scheme_gicp_and_ = false;
+    bool scheme_gicp_and_ = true;
     bool scheme_event_quality_ = false;
     bool scheme_edge_weight_ = false;
     bool scheme_direct_full_weight_ = false;
     bool scheme_direct_full_ndt_ = false;
-    bool scheme_queue_backtrack_ = false;
+    bool scheme_queue_backtrack_ = true;
     bool scheme_backtrack_head_first_ = false;
     bool scheme_res_gate_ = false;
     bool scheme_backend_weight_ = false;
-    bool scheme_no_raw_chi2_gate_ = false;
-    bool scheme_enqueue_count1_ = false;
+    bool scheme_no_raw_chi2_gate_ = true;
+    bool scheme_enqueue_count1_ = true;
     bool scheme_reject_weight_ = false;
     bool scheme_queue_fallback_weight_ = false;
     double scheme_queue_fallback_wmax_ = 1.0;
     bool scheme_queue_fallback_chi2_ = false;
-    std::vector<double> ndt_resolutions_{10.0, 5.0, 2.0, 1.0};
+    std::vector<double> ndt_resolutions_{30.0, 10.0, 5.0, 2.0, 1.0};
     double ndt_coarse_step_ = 2.0;
     int ndt_coarse_iterations_ = 100;
     double scheme_res_t_max_ = 12.0;
@@ -181,9 +181,9 @@ class LoopClosing {
     std::vector<LoopCandidate> scheme_history_edges_;
     std::vector<double> scheme_edge_gicp_q_;
     int online_window_kf_ = 0;
-    bool final_opt_enabled_ = false;
+    bool final_opt_enabled_ = true;
     bool final_surface_enabled_ = false;
-    bool final_queue_verify_enabled_ = false;
+    bool final_queue_verify_enabled_ = true;
     std::vector<FinalQueueRecord> scheme_queue_records_;
     int final_surface_tail_n_ = 25;
     int final_surface_tail_topk_ = 2;

@@ -39,10 +39,11 @@ void LoopClosing::Init(const std::string yaml_path) {
     miao::OptimizerConfig config(miao::AlgorithmType::LEVENBERG_MARQUARDT,
                                  miao::LinearSolverType::LINEAR_SOLVER_SPARSE_EIGEN, false);
     config.incremental_mode_ = true;
+    config.parallel_ = false;  // L26 default: serial miao for async loop closing
     if (const char* v = std::getenv("LIGHTNING_MIAO_PARALLEL")) {
         config.parallel_ = (std::atoi(v) != 0);
-        LOG(INFO) << "miao parallel_=" << config.parallel_ << " (env LIGHTNING_MIAO_PARALLEL)";
     }
+    LOG(INFO) << "miao parallel_=" << config.parallel_ << " (default L26=false; env override allowed)";
     optimizer_ = miao::SetupOptimizer<6, 3>(config);
 
     info_motion_.setIdentity();
@@ -146,7 +147,7 @@ void LoopClosing::Init(const std::string yaml_path) {
             try { const double r = std::stod(tok); if (r > 0.0) ndt_resolutions_.push_back(r); } catch (...) {}
         }
     }
-    if (ndt_resolutions_.empty()) ndt_resolutions_ = {10.0, 5.0, 2.0, 1.0};
+    if (ndt_resolutions_.empty()) ndt_resolutions_ = {30.0, 10.0, 5.0, 2.0, 1.0};
     if (const char* v = std::getenv("LIGHTNING_NDT_COARSE_STEP")) ndt_coarse_step_ = std::max(0.05, std::atof(v));
     if (const char* v = std::getenv("LIGHTNING_NDT_COARSE_ITERS")) ndt_coarse_iterations_ = std::max(1, std::atoi(v));
     {
@@ -1192,6 +1193,14 @@ void LoopClosing::RunRejectedQueueFinal() {
         return;
     }
     rejected_queue_final::Settings cfg;
+    // L26 final-queue validation defaults (single source of truth; env override allowed).
+    cfg.min_inlier_ratio = 0.34;
+    cfg.max_median = 0.25;
+    cfg.max_p90 = 0.80;
+    cfg.min_matches = 25;
+    cfg.min_overlap_q = 0.40;
+    cfg.min_overlap_t = 0.005;
+    cfg.min_frame_support = 2;
     if (const char* v = std::getenv("LIGHTNING_FINAL_QUEUE_MIN_INLIER")) cfg.min_inlier_ratio = std::atof(v);
     if (const char* v = std::getenv("LIGHTNING_FINAL_QUEUE_MAX_MEDIAN")) cfg.max_median = std::atof(v);
     if (const char* v = std::getenv("LIGHTNING_FINAL_QUEUE_MAX_P90")) cfg.max_p90 = std::atof(v);
@@ -1252,7 +1261,7 @@ void LoopClosing::RunRejectedQueueFinal() {
     // re-validate against the seed anchor +/-40 submap, and select the seed
     // whose three-frame solution has the best coverage + all-pairs LIO
     // consistency. This does not hardcode any region/anchor/query.
-    int max_hyps = 1;
+    int max_hyps = 12;
     if (const char* v = std::getenv("LIGHTNING_FINAL_QUEUE_HYPS")) max_hyps = std::max(1, std::atoi(v));
     struct SeedHyp {
         int queue_id = -1;
@@ -1268,11 +1277,11 @@ void LoopClosing::RunRejectedQueueFinal() {
         if (rec.chosen_q >= 0 && accepted_queries.count(rec.chosen_q) > 0)
             last_online_accepted_trigger = std::max(last_online_accepted_trigger, rec.trigger_kf);
     }
-    int spatial_top = 0;
+    int spatial_top = 4;
     if (const char* v = std::getenv("LIGHTNING_FINAL_QUEUE_SPATIAL_TOP")) spatial_top = std::max(0, std::atoi(v));
     double spatial_radius = 25.0;
     if (const char* v = std::getenv("LIGHTNING_FINAL_QUEUE_SPATIAL_RADIUS")) spatial_radius = std::atof(v);
-    int local_ndt_enable = 1;
+    int local_ndt_enable = 0;
     if (const char* v = std::getenv("LIGHTNING_FINAL_QUEUE_LOCAL_NDT")) local_ndt_enable = std::atoi(v);
     LOG(INFO) << "FINAL_QUEUE_SPATIAL config last_online_accepted_trigger=" << last_online_accepted_trigger
               << " top=" << spatial_top << " radius=" << spatial_radius
@@ -1389,7 +1398,7 @@ void LoopClosing::RunRejectedQueueFinal() {
     // the strict gate. This is based on trigger order, not hardcoded IDs.
     double tail_dt = 4.5, tail_dr = 16.5, tail_min_ov = 0.55;
     double corr_t_max = 12.0, corr_r_max = 25.0;
-    int tail_relax_enable = 0;
+    int tail_relax_enable = 1;
     if (const char* v = std::getenv("LIGHTNING_FINAL_QUEUE_TAIL_RELAX")) tail_relax_enable = std::atoi(v);
     if (const char* v = std::getenv("LIGHTNING_FINAL_QUEUE_TAIL_DT")) tail_dt = std::atof(v);
     if (const char* v = std::getenv("LIGHTNING_FINAL_QUEUE_TAIL_DR")) tail_dr = std::atof(v);
@@ -1397,7 +1406,7 @@ void LoopClosing::RunRejectedQueueFinal() {
     if (const char* v = std::getenv("LIGHTNING_FINAL_QUEUE_CORR_T_MAX")) corr_t_max = std::atof(v);
     if (const char* v = std::getenv("LIGHTNING_FINAL_QUEUE_CORR_R_MAX")) corr_r_max = std::atof(v);
     LOG(INFO) << "FINAL_QUEUE_CORR_GATE corr_t_max=" << corr_t_max << " corr_r_max=" << corr_r_max;
-    int tail_direct_enable = 0;
+    int tail_direct_enable = 1;
     if (const char* v = std::getenv("LIGHTNING_FINAL_QUEUE_TAIL_ACCEPT")) tail_direct_enable = std::atoi(v);
     std::set<int> tail_relaxed_queues;
     std::set<int> tail_queues;
@@ -1648,7 +1657,7 @@ void LoopClosing::RunRejectedQueueFinal() {
     // FINAL new-edge information/weights only (online edges, motion edges and
     // baseline graph keep full Z). If multi-level -> keep full 6D info. Absolute
     // anchor z span is also logged for diagnosis (may include odometry z drift).
-    bool adaptive_z_weight = false;
+    bool adaptive_z_weight = true;
     double adaptive_z_sep = 2.0;
     std::string adaptive_z_criterion = "rel";
     if (const char* v = std::getenv("LIGHTNING_FINAL_ADAPTIVE_Z_WEIGHT")) adaptive_z_weight = (std::atoi(v) > 0);
@@ -1741,7 +1750,7 @@ void LoopClosing::RunRejectedQueueFinal() {
     auto opt = miao::SetupOptimizer<6, 3>(oc);
     // Final correction window: only the most recent W keyframes are free;
     // the older prefix is fixed so tail corrections cannot warp earlier map.
-    int final_window_kf = 0;
+    int final_window_kf = 100;
     if (const char* v = std::getenv("LIGHTNING_FINAL_QUEUE_WINDOW_KF")) final_window_kf = std::max(0, std::atoi(v));
     const int final_free_start = (final_window_kf > 0 ? std::max(0, n - final_window_kf) : 0);
     LOG(INFO) << "FINAL_QUEUE_WINDOW kf=" << final_window_kf
