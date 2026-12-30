@@ -23,7 +23,7 @@
 
 以下全部来自 L27 版本对每个数据集、每个 skip、每种高度模式各运行一次数据展示，其中skip是指每隔多少帧取一帧用来建图，以减小在嵌入式设备的运算压力。
 
-回环匹配图的读法：**蓝色白边圈** = 接收到的回环当前帧，**蓝色白边菱形** = 该回环在历史轨迹中对应的 anchor；**红色白边圈** = 被拒绝的回环当前帧，**红色白边菱形** = 它的候选 anchor。细实线/虚线只用于连接当前帧与对应 anchor；图中不再堆叠事件文字，只显示接收/拒绝数量。
+回环匹配图的读法：**蓝色白边圈** = 接收到的回环当前帧，**蓝色实线**直接连到该回环在历史轨迹中的 anchor（线端即 anchor 位置，不再画 anchor 标记）；**红色白边圈** = 被拒绝的回环当前帧，**红色虚线**连到它的候选 anchor。背景为按高度着色的彩色地图（色标 Height (m)）；图中不堆叠事件文字，只显示接收/拒绝数量。
 
 ### LibraryF 数据集
 
@@ -36,7 +36,7 @@
 **回环匹配（默认高度处理）**
 
 ![Library hall — revisit matching — L27 skip 0–3 — default height handling](images/optimization_l27/default/libraryf_revisit_all.png)
-四张回环匹配图按 2×2 拼接：左上 skip 0、右上 skip 1、左下 skip 2、右下 skip 3（默认高度处理）；蓝圈/蓝菱形为接收回环的当前帧/anchor，红圈/红菱形为被拒绝回环的当前帧/候选 anchor
+四张回环匹配图按 2×2 拼接：左上 skip 0、右上 skip 1、左下 skip 2、右下 skip 3（默认高度处理）；蓝圈+蓝线为接收回环当前帧及对应 anchor，红圈+红虚线为被拒绝回环当前帧及候选 anchor；背景为按高度着色的地图
 
 ### field 数据集
 ![Field — reconstructed area — L27 — default height handling](images/optimization_l27/default/field_maps.png)
@@ -48,7 +48,7 @@
 **回环匹配（默认高度处理）**
 
 ![Field — revisit matching — L27 skip 0–3 — default height handling](images/optimization_l27/default/field_revisit_all.png)
-四张回环匹配图按 2×2 拼接：左上 skip 0、右上 skip 1、左下 skip 2、右下 skip 3（默认高度处理）；蓝圈/蓝菱形为接收回环的当前帧/anchor，红圈/红菱形为被拒绝回环的当前帧/候选 anchor
+四张回环匹配图按 2×2 拼接：左上 skip 0、右上 skip 1、左下 skip 2、右下 skip 3（默认高度处理）；蓝圈+蓝线为接收回环当前帧及对应 anchor，红圈+红虚线为被拒绝回环当前帧及候选 anchor；背景为按高度着色的地图
 
 
 ### 结果数据
@@ -138,7 +138,7 @@ L27 中该选项的实现语义：
 **回环匹配图**
 
 ![Library hall — revisit matching — L27 skip 0–3 — height kept consistent](images/optimization_l27/height/libraryf_revisit_all.png)
-四张回环匹配图按 2×2 拼接：左上 skip 0、右上 skip 1、左下 skip 2、右下 skip 3（with_height）；蓝圈/蓝菱形为接收回环的当前帧/anchor，红圈/红菱形为被拒绝回环的当前帧/候选 anchor
+四张回环匹配图按 2×2 拼接：左上 skip 0、右上 skip 1、左下 skip 2、右下 skip 3（with_height）；蓝圈+蓝线为接收回环当前帧及对应 anchor，红圈+红虚线为被拒绝回环当前帧及候选 anchor；背景为按高度着色的地图
 
 #### field 数据集（with_height: true）
 
@@ -155,7 +155,7 @@ L27 中该选项的实现语义：
 **回环匹配图**
 
 ![Field — revisit matching — L27 skip 0–3 — height kept consistent](images/optimization_l27/height/field_revisit_all.png)
-四张回环匹配图按 2×2 拼接：左上 skip 0、右上 skip 1、左下 skip 2、右下 skip 3（with_height）；蓝圈/蓝菱形为接收回环的当前帧/anchor，红圈/红菱形为被拒绝回环的当前帧/候选 anchor
+四张回环匹配图按 2×2 拼接：左上 skip 0、右上 skip 1、左下 skip 2、右下 skip 3（with_height）；蓝圈+蓝线为接收回环当前帧及对应 anchor，红圈+红虚线为被拒绝回环当前帧及候选 anchor；背景为按高度着色的地图
 
 > 对比 §2.1.1 可见：默认图中的“分层”是 z 漂移造成的；打开 `with_height` 后，同样的单层场景被压成单层，但回环/触发/final 接受边与默认一致，顶视图不再变形——这是把高度约束放到 final 回环接受之后的结果。
 
