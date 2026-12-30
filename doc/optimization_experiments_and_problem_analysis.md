@@ -82,9 +82,9 @@ loop_closing:
 
 L27 中该选项的实现语义：
 
-- **高度先验不进入 online 回环几何**：online 位姿优化、回环候选匹配、online 接受、final 队列验证与 final loop 优化都按默认 L26 几何运行；因此回环触发、online/final 接受边和 adaptive-Z 与默认逐项一致。
+- **高度先验不进入 online 回环几何**：online 位姿优化、回环候选匹配、online 接受、final 队列验证与 final loop 优化都按默认 L27 回环几何运行；因此回环触发、online/final 接受边和 adaptive-Z 与默认逐项一致。
 - **final 回环全部接受后再做高度一致求解**：`ApplyHeightConsistency()` 重新建立全图优化，包含所有 motion 边、全部已接受回环边，以及每个关键帧的 `z=0` 高度先验（σ=0.1 m，information=100），首帧固定、其余关键帧自由，LM 优化后更新用于 `SaveMap` 的位姿。它不是把关键帧 z 直接置 0，而是带运动/回环约束的联合求解；顶视图足迹因此与默认一致。
-- **默认 `with_height: false`** 保留完整 3D 结果，原有 L26 默认行为不变。
+- **默认 `with_height: false`** 保留完整 3D 结果，原有默认行为不变。
 
 **注意**：`with_height` 的绝对 `z=0` 强先验适合单层任务；如果任务本身是真实多层或存在较大真实坡道，应使用默认 `with_height: false`。它也不修复前端角度漂移的根因，只是给最终地图一个高度一致的单层约束。
 
@@ -159,7 +159,7 @@ L27 中该选项的实现语义：
 
 # 3 当前的优化方案
 
-当前 L27 的默认方案是 **L26 的队列化回环 + 工程优化**，并在此基础上提供**可选的 L27 高度一致单层化**（`with_height: true`）；默认 `with_height: false` 保持完整 3D 与 L26 行为。整体流程：
+当前 L27 的默认方案由**队列化回环、工程优化**以及**可选的高度一致单层化**（`with_height: true`）组成；默认 `with_height: false` 保持完整 3D。整体流程：
 
 ```text
 前向点云/IMU → 帧重组（B4）→ 前端 LIO → 关键帧
@@ -173,9 +173,9 @@ L27 中该选项的实现语义：
          默认：完整 3D 地图        with_height=true：额外高度一致全图求解
 ```
 
-## 3.1 L26 方案
+## 3.1 L27 方案
 
-L26 在 L22 的 queue-loop 算法上不做回环判据改动，重点是把“识别—验证—优化”做成可在低算力平台稳定运行的确定性流程：
+L27 的方案重点是把“识别—验证—优化”做成可在低算力平台稳定运行的确定性流程：
 
 1. **B4 前端优化（M20 默认）**
    - 计时点从逐点 `std::string` 改为 timed-point owner/offset；
@@ -207,11 +207,11 @@ L26 在 L22 的 queue-loop 算法上不做回环判据改动，重点是把“�
 
 ## 3.2 L27：高度约束与回环几何解耦
 
-L27 在 L26 基础上新增**可选的**高度一致单层模式；`with_height: false` 时行为、参数和结果与 L26 完全一致。该模式要回答的是：**如何在保住 L26 回环识别结果的同时，得到 Z 一致的最终地图。**
+L27 在默认方案之上提供**可选的**高度一致单层模式；`with_height: false` 时行为、参数和结果与默认方案完全一致。该模式要回答的是：**如何在保住 L27 回环识别结果的同时，得到 Z 一致的最终地图。**
 
 关键设计是把高度约束从 online 回环几何中移出：
 
-- `with_height: true` 时，online 位姿优化、回环候选匹配、online 接受、final 队列验证和 final loop 优化都按默认 L26 几何运行，**不添加** `EdgeHeightPrior`；
+- `with_height: true` 时，online 位姿优化、回环候选匹配、online 接受、final 队列验证和 final loop 优化都按默认 L27 回环几何运行，**不添加** `EdgeHeightPrior`；
 - 所有回环边接受并完成 final 求解后，`ApplyHeightConsistency()` 再对全图做一次高度一致优化：
   - 所有相邻关键帧的 motion 边（完整 6D）；
   - online 与 final 已接受的全部回环边；
@@ -305,18 +305,12 @@ ros2 service call /lightning/save_map lightning/srv/SaveMap "{map_id: online_map
 
 等待 `response: 0`，再在终端 1 按 Ctrl+C；地图保存在在线建图进程工作目录的 `data/online_map/` 下。每次运行使用新的 `map_id`；在线建图必须显式保存。
 
-## 4.5 本文实验环境、配置与指标
-
-- **运行环境**：WSL Ubuntu 22.04，空目录 fresh clone L27（`7ec74be`），`scripts/build.sh` 从零编译（4 min 10 s）；清空 `LIGHTNING_*` 环境变量。
-- **配置与实验记录（本地分析目录，不在仓库）**：16 个配置 `{libraryf,field}_skip{0..3}_{base,height}.yaml` 保存在本地 `analysis/libraryf_20261223/design_v1_L27/configs/`；base 与 height 仅 `loop_closing.with_height` 不同，均 `system.with_ui: false`。16 次运行的 stdout/stderr/console/details 日志（`design_v1_L27/logs/`）、汇总表（`all_16_runs_summary.csv`、`l27_map_summary.csv`）及本地图件包 `analysis/libraryf_20261223/design_v1_L27_figures.zip` 均不在仓库中；该 zip 包含配置、汇总表与旧版图件，不包含 16 次运行日志。仓库仅包含本文档与 `doc/images/optimization_l27/` 下的图件。
-- **指标定义**：`z 1st percentile` 为整张导出地图点云高度的 1% 分位；`height spread` 用高度标准差；首尾距离是轨迹起点到终点的三维距离，仅作一致性参考（LibraryF 的首尾不一定在同一物理位置）。
-
-## 4.6 局限
+## 4.5 局限
 
 - **局限**：
   - 无 surveyed ground truth，本文以回环决策一致、顶视图足迹、高度分布和首尾距离作客观检查，不等同于绝对几何精度；
   - LibraryF 的 z 漂移来自前端角度/姿态误差，L27 的高度一致性是最终成图约束，不是对漂移根因的修复；
   - `with_height: true` 仍使用强绝对 z=0 先验，不适合真实多层/坡道任务；
   - 雷达帧的 200 ms 拼接、后组不稳定和缺线是输入事实，系统做兼容而非声称消除；
-  - 默认 `with_height: false` 保留 L26 的完整 3D 结果；
+  - 默认 `with_height: false` 保留完整的 3D 结果；
   - field 的后组大部分时间在线，但存在 531 帧仅前组、1,081 帧前后组线数不全、1,270 帧约 200 ms 覆盖；仍需要鲁棒回环和严格验证。
