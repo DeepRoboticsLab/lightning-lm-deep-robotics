@@ -54,6 +54,7 @@ endforeach ()
 
 rosidl_generate_interfaces(${PROJECT_NAME}
         "msg/SlamInput.msg"
+        "msg/ScanMotion.msg"
         ${MY_SRV_FILES}
         ${MY_MSG_FILES}
         ${MY_ACTION_FILES}

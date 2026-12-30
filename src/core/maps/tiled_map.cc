@@ -3,6 +3,7 @@
 //
 
 #include "core/maps/tiled_map.h"
+#include <stdexcept>
 #include "io/file_io.h"
 
 #include <pcl/io/pcd_io.h>
@@ -27,6 +28,7 @@ bool TiledMap::ConvertFromFullPCD(CloudPtr map, const SE3& start_pose, const std
         } else {
             int id = chunk_id_;
             auto new_chunk = std::make_shared<MapChunk>(id, grid, "");
+            new_chunk->AddPoint(pt);
             static_chunks_.emplace(grid, new_chunk);
             id_to_grid_.emplace(id, grid);
             chunk_id_++;
@@ -43,6 +45,7 @@ void TiledMap::SaveToBin(bool only_dynamic) {
     if (!only_dynamic) {
         /// 原点+索引
         std::ofstream fout(options_.map_path_ + "/index.txt");
+        if (!fout) throw std::runtime_error("Cannot open map index for writing");
         fout << std::setprecision(18) << origin_[0] << " " << origin_[1] << " " << origin_[2] << std::endl;
 
         for (auto& cp : static_chunks_) {
@@ -50,10 +53,13 @@ void TiledMap::SaveToBin(bool only_dynamic) {
                 continue;
             }
 
-            std::string filename = options_.map_path_ + "/" + std::to_string(cp.second->id_) + ".pcd";
-            pcl::io::savePCDFileBinaryCompressed(filename,
-                                                 *math::VoxelGrid(cp.second->cloud_, options_.voxel_size_in_chunk_));
-            fout << cp.second->id_ << " " << cp.first[0] << " " << cp.first[1] << " " << filename << std::endl;
+            const std::string name = std::to_string(cp.second->id_) + ".pcd";
+            const std::string filename = options_.map_path_ + "/" + name;
+            const auto tile = math::VoxelGrid(cp.second->cloud_, options_.voxel_size_in_chunk_);
+            if (!tile || tile->empty() || pcl::io::savePCDFileBinaryCompressed(filename, *tile) < 0) {
+                throw std::runtime_error("Cannot save required map tile: " + filename);
+            }
+            fout << cp.second->id_ << " " << cp.first[0] << " " << cp.first[1] << " " << name << std::endl;
         }
 
         /// functional points
@@ -65,6 +71,8 @@ void TiledMap::SaveToBin(bool only_dynamic) {
                  << q.z() << " " << q.w() << std::endl;
         }
 
+        fout.close();
+        if (!fout) throw std::runtime_error("Incomplete map index");
         return;
     }
 
@@ -222,6 +230,18 @@ void TiledMap::ClearMap() {
     UL lock2(dynamic_data_mutex_);
     static_chunks_.clear();
     dynamic_chunks_.clear();
+    // No IDs, cached grids or start poses from the previous bundle may
+    // survive a reload, even when its first grid has the same coordinates.
+    id_to_grid_.clear();
+    loaded_chunks_.clear();
+    static_grids_.clear();
+    dynamic_grids_.clear();
+    dynamic_polygon_.clear();
+    func_points_.clear();
+    chunk_id_ = 0;
+    last_load_grid_set_ = false;
+    map_updated_ = dynamic_map_updated_ = false;
+    flag_first_static_scan_ = flag_first_dynamic_scan_ = true;
     origin_.setZero();
 }
 

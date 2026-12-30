@@ -16,6 +16,8 @@
 
 #include <yaml-cpp/yaml.h>
 #include <filesystem>
+#include <rclcpp/executors/multi_threaded_executor.hpp>
+#include <chrono>
 #include <opencv2/opencv.hpp>
 
 namespace lightning {
@@ -30,6 +32,7 @@ bool SlamSystem::Init(const std::string& yaml_path) {
     }
 
     auto yaml = YAML::LoadFile(yaml_path);
+    lio_->EnableTiming(!options_.audit_directory_.empty());
     if (!options_.recording_directory_.empty()) {
         recorder_ = std::make_unique<SlamRecorder>(options_.recording_directory_, yaml_path);
         lio_->SetInputCallback([this](const MeasureGroup& input) { recorder_->Record(input); });
@@ -110,25 +113,28 @@ bool SlamSystem::Init(const std::string& yaml_path) {
                 imu->angular_velocity =
                     Vec3d(msg->angular_velocity.x, msg->angular_velocity.y, msg->angular_velocity.z);
 
-                sensor_queue_.AddMessage([this, imu]() { ProcessIMU(imu); }, sizeof(IMU) + 128);
+                Enqueue('I', msg->header.stamp, sizeof(IMU) + 128, [this, imu]() { ProcessIMU(imu); });
             });
 
         cloud_sub_ = node_->create_subscription<sensor_msgs::msg::PointCloud2>(
             cloud_topic_, lidar_qos, [this](sensor_msgs::msg::PointCloud2::SharedPtr cloud) {
                 console::ReceivedLidar();
-                sensor_queue_.AddMessage([this, cloud]() { ProcessLidar(cloud); }, cloud->data.size() + sizeof(*cloud) + 256);
+                Enqueue('L', cloud->header.stamp, cloud->data.size() + sizeof(*cloud) + 256,
+                        [this, cloud]() { ProcessLidar(cloud); });
             });
 
         livox_sub_ = node_->create_subscription<livox_ros_driver2::msg::CustomMsg>(
             livox_topic_, lidar_qos, [this](livox_ros_driver2::msg::CustomMsg ::SharedPtr cloud) {
                 console::ReceivedLidar();
-                sensor_queue_.AddMessage([this, cloud]() { ProcessLidar(cloud); },
-                                        cloud->points.size() * sizeof(cloud->points[0]) + sizeof(*cloud) + 128);
+                Enqueue('L', cloud->header.stamp, cloud->points.size() * sizeof(cloud->points[0]) + sizeof(*cloud) + 128,
+                        [this, cloud]() { ProcessLidar(cloud); });
             });
 
+        save_group_ = node_->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
         savemap_service_ = node_->create_service<SaveMapService>(
             "lightning/save_map", [this](SaveMapService::Request::SharedPtr req,
-                                         SaveMapService::Response::SharedPtr res) { SaveMap(req, res); });
+                                         SaveMapService::Response::SharedPtr res) { SaveMap(req, res); },
+            rmw_qos_profile_services_default, save_group_);
 
         sensor_queue_.SetName("sensor input");
         sensor_queue_.SetMaxSize(4096);
@@ -139,6 +145,26 @@ bool SlamSystem::Init(const std::string& yaml_path) {
     }
 
     return true;
+}
+
+void SlamSystem::Enqueue(char topic, const builtin_interfaces::msg::Time& time, size_t bytes,
+                         std::function<void()> process) {
+    const auto now = InputTiming::now();
+    std::lock_guard<std::mutex> lock(ingress_);
+    if (!options_.audit_directory_.empty()) {
+        if (receipts_.size() < 2000000) {
+            // deque keeps the addresses of existing samples stable on push_back.
+            receipts_.push_back({int64_t(time.sec) * 1000000000 + time.nanosec, now, 0, topic});
+            auto* row = &receipts_.back();
+            process = [row, task = std::move(process)]() {
+                row->dispatched = InputTiming::now();
+                task();
+            };
+        } else {
+            complete_receipts_ = false;
+        }
+    }
+    sensor_queue_.AddMessage(process, bytes);
 }
 
 SlamSystem::~SlamSystem() {
@@ -177,12 +203,40 @@ void SlamSystem::SaveMap(const SaveMapService::Request::SharedPtr request,
 }
 
 bool SlamSystem::SaveMap(const std::string& path) {
+    std::lock_guard<std::mutex> save_lock(exporting_);
+    MapEpoch epoch;
+    std::unique_lock<std::mutex> input_lock(ingress_);
+    const auto start = InputTiming::now();
     sensor_queue_.WaitUntilIdle();
+    const auto sensor = sensor_queue_.Statistics();
+    bool updated = false;
+    while (lio_->Next(updated, true)) HandleLidarResult(updated);
+    const auto flushed = InputTiming::now();
     if (lc_) lc_->WaitUntilIdle();
-    if (lio_->GetAllKeyframes().empty()) {
+    const auto frames = lio_->GetAllKeyframes();
+    if (frames.empty()) {
         LOG(ERROR) << "No keyframes to save; provide LiDAR and IMU data first";
         return false;
     }
+    if (sensor.pending || sensor.active || sensor.submitted != sensor.finished + sensor.dropped ||
+        (lc_ && !lc_->ExportHistory(frames.size(), epoch.history))) {
+        LOG(ERROR) << "Incomplete sensor or loop-closure drain";
+        return false;
+    }
+    epoch.lidar = lidar_messages_;
+    epoch.imu = imu_messages_;
+    epoch.complete_samples = complete_receipts_;
+    epoch.samples.assign(receipts_.begin(), receipts_.end());
+    epoch.capture(frames, options_.with_loop_closing_);
+    LOG(INFO) << "MAP_DRAIN begin=" << start << " flushed=" << flushed << " end=" << epoch.drained
+              << " lidar=" << epoch.lidar << " imu=" << epoch.imu << " frames=" << epoch.frames.size()
+              << " submitted=" << sensor.submitted << " finished=" << sensor.finished << " dropped=" << sensor.dropped
+              << " pending=" << sensor.pending << " active=" << sensor.active << " peak=" << sensor.peak
+              << " peak_bytes=" << sensor.peak_bytes << " audited=" << epoch.samples.size()
+              << " complete=" << epoch.complete_samples;
+    // The optional 2-D grid has its own live state. For the 3-D map, all data
+    // needed by the saver are now detached, so IMU and LiDAR can resume.
+    if (!options_.with_gridmap_) input_lock.unlock();
     std::string save_path = path;
     if (save_path.empty()) {
         save_path = "./data/" + map_name_ + "/";
@@ -199,8 +253,9 @@ bool SlamSystem::SaveMap(const std::string& path) {
         }
     }
 
-    // auto global_map_no_loop = lio_->GetGlobalMap(true);
-    auto global_map = lio_->GetGlobalMap(!options_.with_loop_closing_);
+    if (!options_.with_gridmap_ && options_.review_crossings_ && lc_) epoch.refine();
+    epoch.writeAudit(options_.audit_directory_, export_sequence_++);
+    auto global_map = LaserMapping::AssembleGlobalMap(epoch.frames, !epoch.optimized);
     if (!global_map || global_map->empty()) return false;
     // auto global_map_raw = lio_->GetGlobalMap(!options_.with_loop_closing_, false, 0.1);
 
@@ -208,12 +263,13 @@ bool SlamSystem::SaveMap(const std::string& path) {
     tm_options.map_path_ = save_path;
 
     TiledMap tm(tm_options);
-    SE3 start_pose = lio_->GetAllKeyframes().front()->GetOptPose();
-    tm.ConvertFromFullPCD(global_map, start_pose, save_path);
+    SE3 start_pose = epoch.frames.front()->GetLidarPose(epoch.optimized);
+    if (!tm.ConvertFromFullPCD(global_map, start_pose, save_path)) return false;
 
     if (pcl::io::savePCDFileBinaryCompressed(save_path + "/global.pcd", *global_map) < 0) return false;
-    if (!loc::GlobalLocalization::SaveIndex(save_path, lio_->GetAllKeyframes(), options_.with_loop_closing_)) {
-        LOG(WARNING) << "Map saved without a global initialization index; use a manual initial pose";
+    if (!loc::GlobalLocalization::SaveIndex(save_path, epoch.frames, epoch.optimized)) {
+        LOG(ERROR) << "Incomplete map export: failed to write the global initialization index";
+        return false;
     }
     // pcl::io::savePCDFileBinaryCompressed(save_path + "/global_no_loop.pcd", *global_map_no_loop);
     // pcl::io::savePCDFileBinaryCompressed(save_path + "/global_raw.pcd", *global_map_raw);
@@ -240,7 +296,7 @@ bool SlamSystem::SaveMap(const std::string& path) {
             }
         }
 
-        cv::imwrite(save_path + "/map.pgm", nav_image);
+        if (!cv::imwrite(save_path + "/map.pgm", nav_image)) return false;
 
         /// yaml
         std::ofstream yamlFile(save_path + "/map.yaml");
@@ -267,6 +323,7 @@ bool SlamSystem::SaveMap(const std::string& path) {
 
             yamlFile << emitter.c_str();
             yamlFile.close();
+            if (!yamlFile) return false;
         } catch (...) {
             yamlFile.close();
             return false;
@@ -284,7 +341,7 @@ void SlamSystem::ProcessIMU(const lightning::IMUPtr& imu) {
     ++imu_messages_;
     if (!options_.online_mode_) console::ReceivedImu();
     lio_->ProcessIMU(imu);
-    if (options_.online_mode_) ProcessBufferedLidar(true);
+    ProcessBufferedLidar(true);
 }
 
 void SlamSystem::ProcessLidar(const sensor_msgs::msg::PointCloud2::SharedPtr& cloud) {
@@ -304,8 +361,14 @@ void SlamSystem::ProcessLidar(const livox_ros_driver2::msg::CustomMsg::SharedPtr
 }
 
 void SlamSystem::ProcessBufferedLidar(bool quiet_sync) {
-    const bool updated = lio_->Run(quiet_sync);
-    HandleLidarResult(updated);
+    bool updated = false;
+    if (!lio_->Next(updated)) {
+        if (!quiet_sync) LOG(INFO) << "Waiting for synchronized LiDAR/IMU input";
+        return;
+    }
+    do {
+        HandleLidarResult(updated);
+    } while (lio_->Next(updated));
 }
 
 void SlamSystem::ProcessRecordedInput(const MeasureGroup& input) {
@@ -324,12 +387,20 @@ bool SlamSystem::FinishRecording() {
 
 void SlamSystem::HandleLidarResult(bool updated) {
     auto kf = lio_->GetKeyframe();
-    if (updated && rviz_) {
+    if (updated) {
         const auto state = lio_->GetState();
         SE3 pose = state.GetPose();
-        if (kf) pose = kf->GetOptPose() * kf->GetLIOPose().inverse() * pose;
-        rviz_->Publish(state.timestamp_, pose * SE3(state.offset_R_lidar_, state.offset_t_lidar_),
-                       lio_->GetScanUndist());
+        if (lc_) pose = lc_->MapFromOdometry() * pose;
+        const SE3 laser(state.offset_R_lidar_, state.offset_t_lidar_);
+        const SE3 live = pose * laser;
+        const SE3 raw = state.GetPose() * laser;
+        // At sensor update time, before any subsequent retrospective graph solve.
+        const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        LOG(INFO) << std::setprecision(17) << "LIVE_SCAN " << state.timestamp_ << " "
+                  << live.translation().transpose() << " " << live.unit_quaternion().coeffs().transpose() << " "
+                  << raw.translation().transpose() << " " << raw.unit_quaternion().coeffs().transpose() << " "
+                  << wall << " " << state.vel_.transpose() << " " << state.grav_.vec_.transpose();
+        if (rviz_) rviz_->Publish(state.timestamp_, live, lio_->GetScanUndist());
     }
     if (kf != cur_kf_) {
         cur_kf_ = kf;
@@ -356,7 +427,9 @@ void SlamSystem::HandleLidarResult(bool updated) {
 
 void SlamSystem::Spin() {
     if (options_.online_mode_ && node_ != nullptr) {
-        spin(node_);
+        rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions(), 2);
+        executor.add_node(node_);
+        executor.spin();
     }
 }
 

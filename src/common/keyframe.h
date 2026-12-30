@@ -7,6 +7,7 @@
 
 #include "common/eigen_types.h"
 #include "common/nav_state.h"
+#include "common/gyro_interval.h"
 #include "common/point_def.h"
 #include "common/std_types.h"
 
@@ -19,14 +20,15 @@ class Keyframe {
     using Ptr = std::shared_ptr<Keyframe>;
 
     Keyframe() {}
-    Keyframe(unsigned long id, CloudPtr cloud, NavState state)
-        : id_(id), cloud_(cloud), state_(state), pose_lio_(state.GetPose()) {
+    Keyframe(unsigned long id, CloudPtr cloud, NavState state, GyroInterval interval = {})
+        : id_(id), cloud_(cloud), pose_lio_(state.GetPose()), state_(state), interval_(interval) {
         timestamp_ = state_.timestamp_;
         pose_opt_ = pose_lio_;
     }
 
     unsigned long GetID() const { return id_; }
     CloudPtr GetCloud() const { return cloud_; }
+    const GyroInterval &GetGyroInterval() const { return interval_; }
 
     SE3 GetLIOPose() {
         UL lock(data_mutex_);
@@ -44,6 +46,13 @@ class Keyframe {
     SE3 GetOptPose() {
         UL lock(data_mutex_);
         return pose_opt_;
+    }
+
+    // Deskewed clouds and place descriptors live in LiDAR coordinates.
+    // Pose-graph vertices and LIO states always describe the IMU.
+    SE3 GetLidarPose(bool optimized) {
+        UL lock(data_mutex_);
+        return (optimized ? pose_opt_ : pose_lio_) * SE3(state_.offset_R_lidar_, state_.offset_t_lidar_);
     }
 
     void SetOptPose(const SE3& pose) {
@@ -72,6 +81,7 @@ class Keyframe {
     SE3 pose_opt_;  // 后端优化后的pose
 
     NavState state_;  // 卡尔曼滤波器状态
+    const GyroInterval interval_{};
 };
 
 }  // namespace lightning

@@ -16,6 +16,7 @@ class GlobalLocalization {
         bool valid = false;
         SE3 pose;
         double confidence = 0;
+        unsigned tried = 0, refined = 0;
     };
 
     GlobalLocalization();

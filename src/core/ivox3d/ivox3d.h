@@ -4,6 +4,9 @@
 #pragma once
 
 #include <glog/logging.h>
+#include <array>
+#include <atomic>
+#include <cstdint>
 #include <execution>
 #include <list>
 #include <thread>
@@ -43,6 +46,17 @@ class IVox {
     using PointVector = std::vector<PointType, Eigen::aligned_allocator<PointType>>;
     using DistPoint = typename NodeType::DistPoint;
 
+    // One scratch record per query, private to the caller. During iterative
+    // fitting only the grid membership can be reused. Distances, neighbour
+    // selection and surface fitting must follow the new query every time.
+    class Neighborhood {
+        friend class IVox;
+        std::uint64_t revision_ = 0;
+        KeyType center_ = KeyType::Zero();
+        std::array<NodeType*, 27> nodes_{};
+        std::size_t count_ = 0;
+    };
+
     enum class NearbyType {
         CENTER,  // center only
         NEARBY6,
@@ -76,7 +90,8 @@ class IVox {
     bool GetClosestPoint(const PointType& pt, PointType& closest_pt);
 
     /// get nn with condition
-    bool GetClosestPoint(const PointType& pt, PointVector& closest_pt, int max_num = 5, double max_range = 5.0);
+    bool GetClosestPoint(const PointType& pt, PointVector& closest_pt, int max_num = 5, double max_range = 5.0,
+                         Neighborhood* cache = nullptr);
 
     /// get nn in cloud
     bool GetClosestPoint(const PointVector& cloud, PointVector& closest_cloud);
@@ -97,27 +112,82 @@ class IVox {
     /// position to grid
     KeyType Pos2Grid(const PtType& pt) const;
 
+    // A new revision invalidates every outstanding neighbourhood, including
+    // empty searches, evicted cells and a map recreated at the same address.
+    static std::uint64_t NextRevision() {
+        static std::atomic<std::uint64_t> next{1};
+        return next.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    std::uint64_t revision_ = NextRevision();
     Options options_;
-    std::unordered_map<KeyType, typename std::list<std::pair<KeyType, NodeType>>::iterator, math::hash_vec<dim>>
-        grids_map_;                                        // voxel hash map
-    std::list<std::pair<KeyType, NodeType>> grids_cache_;  // voxel cache
-    std::vector<KeyType> nearby_grids_;                    // nearbys
+    using Lru = std::list<std::pair<KeyType, NodeType>>;
+    // A 4x4x4 block fits one 64-bit occupancy mask. Keep a single index of
+    // stable list iterators. Evict cells individually, even on block edges.
+    struct Address {
+        KeyType block;
+        unsigned slot = 0;
+        explicit Address(const KeyType& key) {
+            static_assert(dim > 0 && dim <= 3);
+            for (int i = 0; i < dim; ++i) {
+                // Unsigned shifts also split negative keys at multiples of four.
+                const auto u = static_cast<unsigned>(key[i]);
+                block[i] = static_cast<int>(u >> 2);
+                slot |= (u & 3u) << (2 * i);
+            }
+        }
+        std::uint64_t Mask() const { return std::uint64_t(1) << slot; }
+        unsigned Parity() const {
+            unsigned index = 0;
+            for (int i = 0; i < dim; ++i) index |= (block[i] & 1) << i;
+            return index;
+        }
+    };
+    struct Block {
+        std::uint64_t occupied = 0;
+        std::array<typename Lru::iterator, 1u << (2 * dim)> cells;
+    };
+    struct BlockHash {
+        size_t operator()(const KeyType& block) const noexcept {
+            constexpr unsigned prime[3] = {73856093u, 471943u, 83492791u};
+            unsigned h = 0;
+            for (int i = 0; i < dim; ++i) h ^= static_cast<unsigned>(block[i]) * prime[i];
+            return h;
+        }
+    };
+
+    template <typename Visit>
+    void VisitNearby(const KeyType& key, Visit visit) const {
+        // The stencil spans at most two consecutive blocks on each axis.
+        // Their parity triples are unique within this one query, including
+        // across zero. Keep the original traversal order for tie breaking.
+        std::array<const Block*, 1u << dim> blocks{};
+        unsigned seen = 0;
+        for (const KeyType& delta : nearby_grids_) {
+            const Address a(key + delta);
+            const unsigned i = a.Parity();
+            if (!(seen & (1u << i))) {
+                seen |= 1u << i;
+                const auto it = index_.find(a.block);
+                if (it != index_.end()) blocks[i] = &it->second;
+            }
+            const Block* block = blocks[i];
+            if (block && (block->occupied & a.Mask())) visit(block->cells[a.slot]->second);
+        }
+    }
+
+    std::unordered_map<KeyType, Block, BlockHash> index_;
+    Lru grids_cache_;
+    std::vector<KeyType> nearby_grids_;
 };
 
 template <int dim, IVoxNodeType node_type, typename PointType>
 bool IVox<dim, node_type, PointType>::GetClosestPoint(const PointType& pt, PointType& closest_pt) {
     std::vector<DistPoint> candidates;
     auto key = Pos2Grid(math::ToEigen<float, dim>(pt));
-    std::for_each(nearby_grids_.begin(), nearby_grids_.end(), [&key, &candidates, &pt, this](const KeyType& delta) {
-        auto dkey = key + delta;
-        auto iter = grids_map_.find(dkey);
-        if (iter != grids_map_.end()) {
-            DistPoint dist_point;
-            bool found = iter->second->second.NNPoint(pt, dist_point);
-            if (found) {
-                candidates.emplace_back(dist_point);
-            }
-        }
+    VisitNearby(key, [&](NodeType& node) {
+        DistPoint dist_point;
+        if (node.NNPoint(pt, dist_point)) candidates.emplace_back(dist_point);
     });
 
     if (candidates.empty()) {
@@ -131,9 +201,8 @@ bool IVox<dim, node_type, PointType>::GetClosestPoint(const PointType& pt, Point
 
 template <int dim, IVoxNodeType node_type, typename PointType>
 bool IVox<dim, node_type, PointType>::GetClosestPoint(const PointType& pt, PointVector& closest_pt, int max_num,
-                                                      double max_range) {
+                                                      double max_range, Neighborhood* cache) {
     std::vector<DistPoint> candidates;
-    candidates.reserve(max_num * nearby_grids_.size());
 
     auto key = Pos2Grid(math::ToEigen<float, dim>(pt));
 
@@ -146,12 +215,21 @@ bool IVox<dim, node_type, PointType>::GetClosestPoint(const PointType& pt, Point
     }
 #endif
 
-    for (const KeyType& delta : nearby_grids_) {
-        auto dkey = key + delta;
-        auto iter = grids_map_.find(dkey);
-        if (iter != grids_map_.end()) {
-            iter->second->second.KNNPointByCondition(candidates, pt, max_num, max_range);
+    const auto search = [&](NodeType& node) {
+        node.KNNPointByCondition(candidates, pt, max_num, max_range);
+    };
+    if (cache && nearby_grids_.size() <= cache->nodes_.size()) {
+        if (cache->revision_ != revision_ || cache->center_ != key) {
+            cache->count_ = 0;
+            VisitNearby(key, [&](NodeType& node) { cache->nodes_[cache->count_++] = &node; });
+            cache->center_ = key;
+            cache->revision_ = revision_;
         }
+        candidates.reserve(max_num * cache->count_);
+        for (size_t i = 0; i < cache->count_; ++i) search(*cache->nodes_[i]);
+    } else {
+        candidates.reserve(max_num * nearby_grids_.size());
+        VisitNearby(key, search);
     }
 
     if (candidates.empty()) {
@@ -197,14 +275,14 @@ bool IVox<dim, node_type, PointType>::GetClosestPoint(const PointType& pt, Point
 
 template <int dim, IVoxNodeType node_type, typename PointType>
 size_t IVox<dim, node_type, PointType>::NumValidGrids() const {
-    return grids_map_.size();
+    return grids_cache_.size();
 }
 
 template <int dim, IVoxNodeType node_type, typename PointType>
 size_t IVox<dim, node_type, PointType>::NumPoints() const {
     int ret = 0;
-    for (auto& g : grids_map_) {
-        ret += g.second->second.Size();
+    for (const auto& g : grids_cache_) {
+        ret += g.second.Size();
     }
     return ret;
 }
@@ -256,29 +334,32 @@ bool IVox<dim, node_type, PointType>::GetClosestPoint(const PointVector& cloud, 
 
 template <int dim, IVoxNodeType node_type, typename PointType>
 void IVox<dim, node_type, PointType>::AddPoints(const PointVector& points_to_add) {
-    std::for_each(points_to_add.begin(), points_to_add.end(), [this](const auto& pt) {
-        auto key = Pos2Grid(math::ToEigen<float, dim>(pt));
-
-        auto iter = grids_map_.find(key);
-        if (iter == grids_map_.end()) {
-            PointType center;
-            center.getVector3fMap() = key.template cast<float>() * options_.resolution_;
-
-            grids_cache_.push_front({key, NodeType(center, options_.resolution_)});
-            grids_map_.insert({key, grids_cache_.begin()});
-
-            grids_cache_.front().second.InsertPoint(pt);
-
-            if (grids_map_.size() >= options_.capacity_) {
-                grids_map_.erase(grids_cache_.back().first);
-                grids_cache_.pop_back();
-            }
-        } else {
-            iter->second->second.InsertPoint(pt);
-            grids_cache_.splice(grids_cache_.begin(), grids_cache_, iter->second);
-            grids_map_[key] = grids_cache_.begin();
+    revision_ = NextRevision();
+    for (const auto& pt : points_to_add) {
+        const auto key = Pos2Grid(math::ToEigen<float, dim>(pt));
+        const Address a(key);
+        auto& block = index_[a.block];
+        if (block.occupied & a.Mask()) {
+            auto cell = block.cells[a.slot];
+            cell->second.InsertPoint(pt);
+            // Splicing preserves list iterators.
+            grids_cache_.splice(grids_cache_.begin(), grids_cache_, cell);
+            continue;
         }
-    });
+        PointType center;
+        center.getVector3fMap() = key.template cast<float>() * options_.resolution_;
+        grids_cache_.emplace_front(key, NodeType(center, options_.resolution_));
+        grids_cache_.front().second.InsertPoint(pt);
+        block.cells[a.slot] = grids_cache_.begin();
+        block.occupied |= a.Mask();
+        if (grids_cache_.size() >= options_.capacity_) {
+            const Address old(grids_cache_.back().first);
+            auto it = index_.find(old.block);
+            it->second.occupied &= ~old.Mask();
+            if (!it->second.occupied) index_.erase(it);
+            grids_cache_.pop_back();
+        }
+    }
 }
 
 template <int dim, IVoxNodeType node_type, typename PointType>

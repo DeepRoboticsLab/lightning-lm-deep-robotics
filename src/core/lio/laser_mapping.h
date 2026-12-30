@@ -5,6 +5,8 @@
 #include <condition_variable>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <thread>
+#include <limits>
+#include <memory>
 
 #include "common/eigen_types.h"
 #include "common/imu.h"
@@ -13,6 +15,7 @@
 #include "common/options.h"
 #include "core/ivox3d/ivox3d.h"
 #include "core/lio/eskf.hpp"
+#include "core/lio/scan_fragment.hpp"
 #include "pointcloud_preprocess.h"
 
 #include "livox_ros_driver2/msg/custom_msg.hpp"
@@ -58,6 +61,8 @@ class LaserMapping {
     bool Init(const std::string &config_yaml);
 
     bool Run(bool quiet_sync = false);
+    // Return whether a packet was consumed, independently of acceptance or configured decimation.
+    bool Next(bool &updated, bool flush = false);
     // Internal debug replay bypasses sensor filtering/synchronization exactly once.
     bool RunSynchronized(const MeasureGroup& input);
     using InputCallback = std::function<void(const MeasureGroup&)>;
@@ -73,7 +78,8 @@ class LaserMapping {
     /// 如果已经做了预处理，也可以直接处理点云
     void ProcessPointCloud2(CloudPtr cloud);
 
-    void ProcessIMU(const lightning::IMUPtr &msg_in);
+    // False means that no new prediction can be published for this callback.
+    bool ProcessIMU(const lightning::IMUPtr &msg_in);
 
     /// 保存前端的地图
     void SaveMap();
@@ -84,7 +90,7 @@ class LaserMapping {
     Keyframe::Ptr GetKeyframe() const { return last_kf_; }
 
     /// 获取激光的状态
-    NavState GetState() const { return state_point_; }
+    NavState GetState() const { return ReportState(state_point_); }
 
     /// 获取IMU状态
     NavState GetIMUState() const;
@@ -102,10 +108,26 @@ class LaserMapping {
      * @return
      */
     CloudPtr GetGlobalMap(bool use_lio_pose, bool use_voxel = true, float res = 0.1);
+    static CloudPtr AssembleGlobalMap(const std::vector<Keyframe::Ptr>& frames, bool use_lio_pose,
+                                      bool use_voxel = true, float res = 0.1);
+    void EnableTiming(bool enabled) { timing_enabled_ = enabled; }
 
    private:
+    NavState ReportState(const NavState &s) const;
+    bool timing_enabled_ = false;
+    int downsampled_ = 0;
     // sync lidar with imu
-    bool SyncPackages();
+    bool SyncPackages(bool flush);
+    void QueueScan(const CloudPtr &cloud, double header);
+    void PredictImu(const IMU &imu);
+    struct PendingScan {
+        CloudPtr cloud;
+        double header = 0, first_ms = 0, end = 0;
+    };
+    static constexpr double kOutage = .5;
+    bool NeedsSupport(double stamp) const;
+    void AdmitImu(const lightning::IMUPtr &imu);
+    void AdmitScan(const PendingScan &scan);
 
     void ObsModel(NavState &s, ESKF::CustomObservationModel &obs);
 
@@ -117,10 +139,14 @@ class LaserMapping {
         po.x = p_global(0);
         po.y = p_global(1);
         po.z = p_global(2);
+        po.data[3] = 1.f;
+        po.timestamp = pi.timestamp;
         po.intensity = pi.intensity;
     }
 
     void MapIncremental();
+    void RememberScan();
+    bool Reacquire(double elapsed);
 
     bool LoadParamsFromYAML(const std::string &yaml);
 
@@ -134,6 +160,7 @@ class LaserMapping {
 
     /// modules
     IVoxType::Options ivox_options_;
+    std::unique_ptr<IVoxType> recovery_map_;
     std::shared_ptr<IVoxType> ivox_ = nullptr;                    // localmap in ivox
     std::shared_ptr<PointCloudPreprocess> preprocess_ = nullptr;  // point cloud preprocess
     std::shared_ptr<ImuProcess> p_imu_ = nullptr;                 // imu process
@@ -154,6 +181,7 @@ class LaserMapping {
     CloudPtr scan_undistort_{new PointCloudType()};   // scan after undistortion
     CloudPtr scan_down_body_{new PointCloudType()};   // downsampled scan in body
     CloudPtr scan_down_world_{new PointCloudType()};  // downsampled scan in world
+    std::vector<IVoxType::Neighborhood> neighborhoods_;
     std::vector<PointVector> nearest_points_;         // nearest points of current scan
     std::vector<Vec4f> corr_pts_;                     // inlier pts
     std::vector<Vec4f> corr_norm_;                    // inlier plane norms
@@ -164,34 +192,50 @@ class LaserMapping {
     std::vector<Vec4f> plane_coef_;          // plane coeffs
 
     std::mutex mtx_buffer_;
-    std::deque<double> time_buffer_;
-
-    std::deque<PointCloudType::Ptr> lidar_buffer_;
+    struct BufferedScan {
+        CloudPtr cloud;
+        double begin, end;
+    };
+    PendingScan pending_scan_;
+    lightning::IMUPtr pending_imu_;
+    std::deque<BufferedScan> lidar_buffer_;
     std::deque<lightning::IMUPtr> imu_buffer_;
 
     /// options
     bool keep_first_imu_estimation_ = false;    // 在没有建立地图前，是否要使用前几帧的IMU状态
-    double timediff_lidar_wrt_imu_ = 0.0;
-    double last_timestamp_lidar_ = 0;
+    double last_timestamp_lidar_ = -std::numeric_limits<double>::infinity();
     double lidar_end_time_ = 0;
     double last_timestamp_imu_ = -1.0;
     double first_lidar_time_ = 0.0;
-    bool lidar_pushed_ = false;
+    double last_scan_end_ = -std::numeric_limits<double>::infinity();
+    bool predictor_valid_ = false;
 
     bool enable_skip_lidar_ = true;  // 雷达是否需要跳帧
     int skip_lidar_num_ = 5;         // 每隔多少帧跳一个雷达
     int skip_lidar_cnt_ = 0;
+    lio::ScanFragment fragment_;
 
     /// statistics and flags ///
     int scan_count_ = 0;
-    int publish_count_ = 0;
     bool flg_first_scan_ = true;
     bool flg_EKF_inited_ = false;
-    double lidar_mean_scantime_ = 0.0;
-    int scan_num_ = 0;
     int effect_feat_num_ = 0, frame_num_ = 0;
+    int held_count_ = 0, held_inliers_ = 0;
+    int rejected_ = 0;
+    double uncovered_ = 0;
+    bool continuous_ = false;
+    int motion_points_ = 0;
+    SE3 coast_pose_;
+    std::vector<double> progress_, matched_progress_;
+    struct Snapshot {
+        SE3 pose;
+        CloudPtr cloud;
+        double time;
+    };
+    std::deque<Snapshot> local_history_;
 
-    double last_lidar_time_ = 0;
+    bool lidar_outage_ = false;
+    bool NeedsVerification() const { return lidar_outage_ || uncovered_ > 0 || rejected_ > 0; }
 
     ///////////////////////// EKF inputs and output ///////////////////////////////////////////////////////
     MeasureGroup measures_;  // sync IMU and lidar scan

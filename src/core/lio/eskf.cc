@@ -3,6 +3,7 @@
 //
 
 #include "core/lio/eskf.hpp"
+#include "core/lio/normal_equations.hpp"
 
 namespace lightning {
 
@@ -13,13 +14,39 @@ void ESKF::Predict(const double& dt, const ESKF::ProcessNoiseType& Q, const Vec3
     Eigen::Matrix<double, 24, 12> f_w_ = x_.df_dw();
     Eigen::Matrix<double, 23, process_noise_dim_> f_w_final;
 
+    Mat3d acceleration_frame = x_.rot_.matrix();
     if (constant_velocity_) {
         // p_dot = v, R_dot = R * (gyro - bg)^, v_dot = 0.
         // Keep velocity process noise, but remove acceleration, bias and gravity
         // coupling from both the mean and its Jacobian. Position remains fully 3D.
         f_.segment<3>(12).setZero();
         f_x_.block<3, 23>(12, 0).setZero();
+        // The unmodelled acceleration is a continuous process in CV mode.
+        // Integrate it jointly into position and velocity below.
+        f_w_.block<3, 3>(12, 3).setZero();
         f_w_.block<3, 3>(18, 9).setZero();
+    } else {
+        // Midpoint attitude for the interval-average specific force. Integrate
+        // the corresponding position increment and linearize the same motion.
+        const double half = 0.5 * dt;
+        const Vec3d phi = f_.segment<3>(3) * half;
+        const Mat3d R = x_.rot_.matrix();
+        const Mat3d turn = SO3::exp(phi).matrix();
+        const Vec3d a = turn * (acce - x_.ba_);
+        const Mat3d Rmid = R * turn;
+        const Mat3d slope = R * SO3::hat(a);
+        f_.segment<3>(12) = R * a + x_.grav_.vec_;
+        f_.segment<3>(0) += half * f_.segment<3>(12);
+        f_x_.block<3, 3>(12, 3) = -slope;
+        f_x_.block<3, 3>(12, 15) = half * slope * math::A_matrix(phi);
+        f_x_.block<3, 3>(12, 18) = -Rmid;
+        f_x_.block<3, 23>(0, 0) += half * f_x_.block<3, 23>(12, 0);
+        f_w_.block<3, 3>(12, 0) = f_x_.block<3, 3>(12, 15);
+        // Account for the integrated force disturbance once, below. Keep
+        // the gyro and both bias random walks on their existing models.
+        acceleration_frame = Rmid;
+        f_w_.block<3, 3>(12, 3).setZero();
+        f_w_.block<3, 12>(0, 0) = half * f_w_.block<3, 12>(12, 0);
     }
 
     NavState x_before = x_;
@@ -98,6 +125,18 @@ void ESKF::Predict(const double& dt, const ESKF::ProcessNoiseType& Q, const Vec3
 
     F_x1_ += f_x_final * dt;
     P_ = (F_x1_)*P_ * (F_x1_).transpose() + (dt * f_w_final) * Q * (dt * f_w_final).transpose();
+    if (dt > 0.) {
+        // As in the velocity model, interpret the independent acceleration
+        // block as a continuous disturbance intensity. Freeze the body axes
+        // at the same midpoint as the deterministic specific force. Integrate
+        // [tau I; I] Qv [tau I; I]^T over the prediction interval.
+        const Mat3d Qv = acceleration_frame * Q.block<3, 3>(3, 3) * acceleration_frame.transpose();
+        const Mat3d cross = (.5 * dt * dt) * Qv;
+        P_.block<3, 3>(0, 0) += (dt * dt * dt / 3.) * Qv;
+        P_.block<3, 3>(0, 12) += cross;
+        P_.block<3, 3>(12, 0) += cross.transpose();
+        P_.block<3, 3>(12, 12) += dt * Qv;
+    }
 }
 
 /**
@@ -108,7 +147,7 @@ void ESKF::Predict(const double& dt, const ESKF::ProcessNoiseType& Q, const Vec3
  * @param obs
  * @param R
  */
-void ESKF::Update(ESKF::ObsType obs, const double& R) {
+bool ESKF::Update(ESKF::ObsType obs, const double& R, const SO3 *initial_rotation) {
     custom_obs_model_.valid_ = true;
     custom_obs_model_.converge_ = true;
 
@@ -120,17 +159,30 @@ void ESKF::Update(ESKF::ObsType obs, const double& R) {
     StateVecType dx_current = StateVecType::Zero();  // 本轮迭代的dx
 
     NavState start_x = x_;  // 迭代的起点
+    // Optional scan-based linearization point. Innovations and rollback
+    // still use the original propagated prior and its original covariance.
+    if (initial_rotation) x_.rot_ = *initial_rotation;
     NavState last_x = x_;
 
     int converged_times = 0;
     double last_lidar_res = 0;
 
     double init_res = 0.0;
-    static double iterated_num = 0;
-    static double update_num = 0;
-    update_num += 1;
+    iterations_ = 0;
+    const auto reject = [&]() {
+        x_ = start_x;
+        P_ = P_propagated;
+        return false;
+    };
+    using Match = CustomObservationModel::Match;
+    bool have_strict_residual = false;
     for (int i = -1; i < maximum_iter_; i++) {
         custom_obs_model_.valid_ = true;
+        // The existing budget includes iteration -1. Reserve one full strict
+        // iteration, and do not mix proposal residuals with Anderson history.
+        const bool eligible = i == -1 && maximum_iter_ > 0 && !use_aa_ && !initial_rotation &&
+                              !constant_velocity_ && obs == ObsType::LIDAR;
+        custom_obs_model_.match_ = eligible ? Match::AllowProposal : Match::Strict;
 
         /// 计算observation function，主要是residual_, h_x_, s_
         /// x_ 在每次迭代中都是更新的，线性化点也会更新
@@ -146,18 +198,19 @@ void ESKF::Update(ESKF::ObsType obs, const double& R) {
             bias_obs_func_(x_, custom_obs_model_);
         }
 
+        const bool proposal = custom_obs_model_.match_ == Match::ProposalOnly;
+        if (!custom_obs_model_.valid_ || (proposal && !eligible)) return reject();
+        if (custom_obs_model_.h_x_.cols() != 12 || custom_obs_model_.h_x_.rows() == 0 ||
+            custom_obs_model_.residual_.size() != custom_obs_model_.h_x_.rows()) return reject();
         if (use_aa_ && i > -1 && (obs == ObsType::LIDAR || obs == ObsType::WHEEL_SPEED_AND_LIDAR) &&
             custom_obs_model_.lidar_residual_mean_ >= last_lidar_res * 1.01) {
             x_ = last_x;
-            break;
-        }
-        iterated_num += 1;
-
-        if (!custom_obs_model_.valid_) {
-            continue;
+            P_ = P_propagated;
+            return true;
         }
 
-        if (i == -1) {
+        if (!proposal && !have_strict_residual) {
+            have_strict_residual = true;
             init_res = custom_obs_model_.lidar_residual_mean_;
             if (init_res < 1e-9) {
                 init_res = 1e-9;  // 可能有零
@@ -165,7 +218,7 @@ void ESKF::Update(ESKF::ObsType obs, const double& R) {
         }
 
         iterations_ = i + 2;  // i从-1开始计
-        final_res_ = custom_obs_model_.lidar_residual_mean_ / init_res;
+        if (!proposal) final_res_ = custom_obs_model_.lidar_residual_mean_ / init_res;
 
         int dof_measurement = custom_obs_model_.h_x_.rows();
         StateVecType dx = x_.boxminus(start_x);  // 当前x与起点之间的dx
@@ -225,10 +278,10 @@ void ESKF::Update(ESKF::ObsType obs, const double& R) {
             K_H = K * h_x_cur;
         } else {
             /// 纯雷达观测
-            double R_inv = 1.0 / (R * dof_measurement);
-
             // HTRH = H^T R^-1 H
-            Eigen::Matrix<double, 12, 12> HTH = custom_obs_model_.h_x_.transpose() * custom_obs_model_.h_x_;
+            Eigen::Matrix<double, 12, 12> HTH;
+            Eigen::Matrix<double, 12, 1> rhs;
+            lio::NormalEquations(custom_obs_model_.h_x_, custom_obs_model_.residual_, HTH, rhs);
 
             CovType P_temp = (P_ / R).inverse();  // P阵上面已经更新
             P_temp.block<12, 12>(0, 0) += HTH;    // Q in (38)
@@ -236,7 +289,7 @@ void ESKF::Update(ESKF::ObsType obs, const double& R) {
 
             // Q*H^T * R^-1 * r = K * r
             // <-- K ----->
-            K_r = Q_inv.template block<23, 12>(0, 0) * custom_obs_model_.h_x_.transpose() * custom_obs_model_.residual_;
+            K_r.noalias() = Q_inv.template block<23, 12>(0, 0) * rhs;
 
             // K_H = Q^-1 H^T R^-1 H
             //       <--  K     ->
@@ -247,11 +300,20 @@ void ESKF::Update(ESKF::ObsType obs, const double& R) {
         // dx = Kr + (KH-I) dx
         dx_current = K_r + (K_H - Eigen::Matrix<double, 23, 23>::Identity()) * dx_current;
 
-        // check nan
-        for (int j = 0; j < 23; ++j) {
-            if (std::isnan(dx_current(j, 0))) {
-                return;
-            }
+        if (!dx_current.allFinite()) return reject();
+
+        if (proposal) {
+            // Keep just the candidate pose. Rebuild correspondences from
+            // scratch before testing convergence, with the original prior.
+            x_.pos_ = start_x.pos_ + dx_current.head<3>();
+            x_.rot_ = start_x.rot_ * SO3::exp(dx_current.segment<3>(3));
+            P_ = P_propagated;
+            // Fail closed if a callback returns without replacing the proposal.
+            custom_obs_model_.h_x_.resize(0, 12);
+            custom_obs_model_.residual_.resize(0);
+            custom_obs_model_.lidar_residual_mean_ = 0.0;
+            custom_obs_model_.lidar_residual_max_ = 0.0;
+            continue;
         }
 
         if (!use_aa_) {
@@ -347,9 +409,12 @@ void ESKF::Update(ESKF::ObsType obs, const double& R) {
 
             P_ = L_ - K_H.block<23, 12>(0, 0) * P_.template block<12, 23>(0, 0);
 
-            break;
+            if (!P_.allFinite() || !x_.ToState().allFinite() || P_.diagonal().minCoeff() < -1e-10) return reject();
+            P_ = (0.5 * (P_ + P_.transpose())).eval();
+            return true;
         }
     }
+    return reject();
 }
 
 }  // namespace lightning

@@ -46,7 +46,7 @@ class PoseSmoother {
         }
     }
 
-    void PushPose(const SE3& pose) {
+    void PushPose(const SE3& pose, const SE3* increment = nullptr) {
         UL lock(data_mutex_);
         if (pose_queue_.size() < 3) {
             pose_queue_.push_back(pose);
@@ -57,13 +57,12 @@ class PoseSmoother {
         int n = dr_queue_.size();
         SE3 motion, pred;
 
-        if (motion_effective_) {
-            if (n >= 2) {
-                motion = dr_queue_[n - 2].inverse() * dr_queue_[n - 1];
-            } else {
-                motion = SE3();
-            }
-
+        if (increment && increment->translation().norm() >= smoother_dr_limit_trans_) {
+            LOG(WARNING) << "smoother motion is too large: " << increment->translation().norm();
+            increment = nullptr;
+        }
+        if (increment || (motion_effective_ && n >= 2)) {
+            motion = increment ? *increment : dr_queue_[n - 2].inverse() * dr_queue_[n - 1];
             pred = pose_queue_.back() * motion;  // 预测pose
             output_pose_.translation() =
                 pred.translation() * (1.0 - smooth_factor_) + pose.translation() * smooth_factor_;
@@ -106,6 +105,7 @@ class PoseSmoother {
     void Reset() {
         UL lock(data_mutex_);
         pose_queue_.clear();
+        dr_queue_.clear();
         motion_effective_ = false;
     }
 

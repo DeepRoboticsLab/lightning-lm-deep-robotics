@@ -53,6 +53,10 @@ class ESKF {
     struct CustomObservationModel {
         bool valid_ = true;
         bool converge_ = true;
+        // A matcher may mark an eligible first linearization as proposal-only.
+        // Only a subsequent strict match may commit a measurement update.
+        enum class Match { Strict, AllowProposal, ProposalOnly };
+        Match match_ = Match::Strict;
 
         Eigen::Matrix<double, Eigen::Dynamic, 1> residual_;          // residual: z-Hx
         Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic> h_x_;  // dr/dx, H阵
@@ -93,7 +97,9 @@ class ESKF {
     void Predict(const double& dt, const ProcessNoiseType& Q, const Vec3d& gyro, const Vec3d& acce);
 
     /// 自定义模型更新
-    void Update(ObsType obs, const double& R);
+    // An invalid iteration must never commit a partial state or covariance update.
+    bool Update(ObsType obs, const double& R, const SO3 *initial_rotation = nullptr);
+    double MedianPlaneError() const { return std::sqrt(custom_obs_model_.lidar_residual_mean_); }
 
     // accessors
     const NavState& GetX() const { return x_; }

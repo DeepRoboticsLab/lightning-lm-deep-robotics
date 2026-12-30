@@ -83,8 +83,9 @@ bool Graph::DetachVertex(std::shared_ptr<Vertex> v) {
     }
 
     assert(it->second == v);
-    for (auto& iter : v->GetEdges()) {
-        auto e = iter;
+    // SetEdgeVertex erases from this vertex's incidence list.
+    const auto incident = v->GetEdges();
+    for (auto* e : incident) {
         for (size_t i = 0; i < e->GetVertices().size(); i++) {
             if (v.get() == e->GetVertex(i)) {
                 SetEdgeVertex(e, i, nullptr);
@@ -110,7 +111,7 @@ bool Graph::RemoveEdge(Edge* e) {
             continue;
         }
 
-        vit->RemoveEdge((*it).get());
+        vit->RemoveEdge(edge_to_remove.get());
     }
     return true;
 }
@@ -139,11 +140,9 @@ bool Graph::RemoveVertex(std::shared_ptr<Vertex> v, bool detach) {
     assert(it->second == v);
 
     // remove all edges which are entering or leaving v;
-    int cnt_removed_edges = 0;
-    for (auto& e : v->GetEdges()) {
-        RemoveEdge(e);
-        cnt_removed_edges++;
-    }
+    // RemoveEdge unlinks the factor from both endpoints.
+    const auto incident = v->GetEdges();
+    for (auto* e : incident) RemoveEdge(e);
 
     vertices_.erase(it);
     return true;

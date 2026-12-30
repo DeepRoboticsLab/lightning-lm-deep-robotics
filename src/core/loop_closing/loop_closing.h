@@ -6,6 +6,7 @@
 #define LIGHTNING_LOOP_CLOSING_H
 
 #include "common/keyframe.h"
+#include "core/loop_closing/crossing_review.h"
 #include "common/loop_candidate.h"
 #include "utils/async_message_process.h"
 
@@ -15,7 +16,7 @@
 namespace lightning {
 
 /**
- * 基于grid ndt的回环检测
+ * Bounded submap verification and anchored pose graph
  */
 class LoopClosing {
    public:
@@ -33,13 +34,13 @@ class LoopClosing {
         double ndt_score_th_ = 0.6;  // ndt位姿分值
 
         /// 图优化权重
-        double motion_trans_noise_ = 0.1;               // 位移权重
-        double motion_rot_noise_ = 3.0 * M_PI / 180.0;  // 旋转权重
+        double motion_trans_noise_ = 0.052;              // 位移权重
+        double motion_rot_noise_ = 0.20 * M_PI / 180.0;  // 旋转权重
 
-        double loop_trans_noise_ = 0.2;               // 位移权重
-        double loop_rot_noise_ = 3.0 * M_PI / 180.0;  // 旋转权重
+        double loop_trans_noise_ = 0.04;               // 位移权重
+        double loop_rot_noise_ = 0.16 * M_PI / 180.0;  // 旋转权重
 
-        double rk_loop_th_ = 5.2 / 5;  // 回环的RK阈值
+        double max_loop_chi2_ = 25;  // whitened joint residual, six degrees of freedom
 
         bool with_height_ = true;
         bool optimize_on_every_keyframe_ = true;
@@ -55,6 +56,26 @@ class LoopClosing {
     void AddKF(Keyframe::Ptr kf);
     void WaitUntilIdle() { kf_thread_.WaitUntilIdle(); }
 
+    // Read only after WaitUntilIdle, with no producer allowed to enqueue a new keyframe.
+    bool ExportHistory(size_t frames, crossing::History& out) {
+        const auto queue = kf_thread_.Statistics();
+        LOG(INFO) << "LOOP_DRAIN submitted=" << queue.submitted << " finished=" << queue.finished
+                  << " pending=" << queue.pending << " active=" << queue.active << " dropped=" << queue.dropped
+                  << " peak=" << queue.peak << " completed_kf=" << completed_ << " frames=" << frames;
+        if (queue.pending || queue.active || queue.dropped || completed_ != frames || all_keyframes_.size() != frames ||
+            (options_.online_mode_ && (queue.submitted != frames || queue.finished != frames))) return false;
+        out = history_;
+        if (options_.with_height_ || out.accepted.size() != edge_loops_.size()) out.complete = false;
+        return true;
+    }
+
+    // A single published map-from-odometry transform, even when newer keyframes
+    // are still queued. No correction is fed into inertial propagation.
+    SE3 MapFromOdometry() const {
+        std::lock_guard<std::mutex> lock(correction_mutex_);
+        return map_from_odom_;
+    }
+
     /// 如果检测到新地回环并发生了优化，则调用回调
     using LoopClosedCallback = std::function<void()>;
     void SetLoopClosedCB(LoopClosedCallback cb) { loop_cb_ = cb; }
@@ -68,7 +89,9 @@ class LoopClosing {
     void ComputeLoopCandidates();
 
     /// 计算单个回环候选
-    void ComputeForCandidate(LoopCandidate& c);
+    // Only a measured improvement may create a graph constraint.
+    enum class Check { Inconclusive, Consistent, Correction };
+    Check ComputeForCandidate(LoopCandidate& c);
 
     /// 优化位姿
     void PoseOptimization();
@@ -76,7 +99,7 @@ class LoopClosing {
     Options options_;
 
     Keyframe::Ptr last_kf_ = nullptr;
-    Keyframe::Ptr last_loop_kf_ = nullptr;
+    Keyframe::Ptr last_verified_kf_ = nullptr;
     Keyframe::Ptr last_attempt_kf_ = nullptr;
     Keyframe::Ptr cur_kf_ = nullptr;
     std::vector<Keyframe::Ptr> all_keyframes_;
@@ -92,7 +115,12 @@ class LoopClosing {
     std::vector<std::shared_ptr<miao::VertexSE3>> kf_vert_;
     std::vector<std::shared_ptr<miao::EdgeSE3>> edge_loops_;
 
+    std::vector<double> arc_length_;
+    mutable std::mutex correction_mutex_;
+    SE3 map_from_odom_;
     LoopClosedCallback loop_cb_;
+    crossing::History history_;
+    size_t completed_ = 0;
 };
 
 }  // namespace lightning

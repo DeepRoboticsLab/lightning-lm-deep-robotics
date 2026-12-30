@@ -42,7 +42,7 @@ int main(int argc, char** argv) {
                 [&](sensor_msgs::msg::PointCloud2::SharedPtr cloud) { system.ProcessLidarMsg(cloud); return true; });
         }
         bag.Go();
-        system.Finish();
+        system.FinishRecording();
         if (FLAGS_global_init && !system.HasAcceptedPose()) {
             LOG(ERROR) << "No unambiguous initial pose before the recording ended. "
                           "IMU initialization requires a stationary start; a short or ambiguous view may need more data.";

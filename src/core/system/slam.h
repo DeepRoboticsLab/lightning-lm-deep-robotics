@@ -19,6 +19,7 @@
 #include "common/imu.h"
 #include "common/keyframe.h"
 #include "common/measure_group.h"
+#include "core/system/map_epoch.h"
 
 namespace lightning {
 
@@ -45,6 +46,8 @@ class SlamSystem {
 
         bool online_mode_ = true;  // 在线模式，在线模式下会起一些子线程来做异步处理
         bool with_rviz_ = false;
+        std::string audit_directory_;  // Optional export trace, outside the map.
+        bool review_crossings_ = true;
         std::string recording_directory_;  // Empty disables internal recording.
 
         bool with_cc_ = true;               // 是否需要带交叉验证
@@ -89,7 +92,14 @@ class SlamSystem {
 
     void ProcessBufferedLidar(bool quiet_sync = false);
     void HandleLidarResult(bool updated);
+    void Enqueue(char topic, const builtin_interfaces::msg::Time& time, size_t bytes, std::function<void()> process);
     size_t lidar_messages_ = 0, imu_messages_ = 0;
+    std::mutex ingress_;
+    std::mutex exporting_;
+    rclcpp::CallbackGroup::SharedPtr save_group_;
+    std::deque<InputTiming> receipts_;
+    size_t export_sequence_ = 0;
+    bool complete_receipts_ = true;
     AsyncMessageProcess<std::function<void()>> sensor_queue_;
     Options options_;
     std::atomic_bool running_ = false;

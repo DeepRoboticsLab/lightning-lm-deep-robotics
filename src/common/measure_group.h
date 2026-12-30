@@ -6,6 +6,8 @@
 #define LIGHTNING_MEASURE_GROUP_H
 
 #include <deque>
+#include <optional>
+#include "common/scan_motion.h"
 
 #include "common/imu.h"
 #include "common/odom.h"
@@ -15,6 +17,7 @@ namespace lightning {
 
 /// 同步获取的消息
 struct MeasureGroup {
+    std::optional<ScanMotion> motion_;
     double timestamp_ = 0;  // scan的开始时间
     double lidar_begin_time_ = 0;
     double lidar_end_time_ = 0;

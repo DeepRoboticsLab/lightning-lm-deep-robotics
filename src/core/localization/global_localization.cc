@@ -103,7 +103,7 @@ bool GlobalLocalization::SaveIndex(const std::string& directory,
     const uint32_t count = keyframes.size(); Write(out, count);
     const auto fingerprint = CloudFingerprint(directory + "/global.pcd"); Write(out, fingerprint);
     for (const auto& kf : keyframes) {
-        const auto pose = optimized ? kf->GetOptPose() : kf->GetLIOPose();
+        const auto pose = kf->GetLidarPose(optimized);
         const auto t = pose.translation(); const auto q = pose.unit_quaternion();
         const std::array<double, 7> values{t.x(), t.y(), t.z(), q.x(), q.y(), q.z(), q.w()};
         for (double v : values) Write(out, v);
@@ -198,15 +198,28 @@ GlobalLocalization::Result GlobalLocalization::Search(const CloudPtr& scan) {
                 return SamePlace(candidate.pose, other.pose, 8, M_PI / 4);
             })) continue;
         selected.push_back(candidate);
+        ++result.tried;
         if (impl_->matcher->RefineInitialCandidate(sampled, candidate.pose, candidate.confidence)) {
             accepted.push_back(candidate);
+            ++result.refined;
         }
         if (selected.size() == 10) break;
     }
     std::stable_sort(accepted.begin(), accepted.end(),
                      [](const Candidate& a, const Candidate& b) { return a.confidence > b.confidence; });
-    if (accepted.empty() || accepted.front().confidence < 2.2 || accepted.front().descriptor < .55) return result;
+    if (accepted.empty() || accepted.front().descriptor < .55) return result;
+    // A coherent set of descriptors can converge on one repeated bay.
+    // Only add a neighbour supported by a separate surface registration
+    // and a new NDT fit. Keep the original for the ambiguity check.
+    auto neighbour = accepted.front();
+    if (impl_->matcher->ProposeNeighbour(scan, sampled, neighbour.pose, neighbour.confidence)) {
+        if (neighbour.confidence > accepted.front().confidence)
+            accepted.insert(accepted.begin(), neighbour);
+        else
+            accepted.push_back(neighbour);
+    }
     const auto& best = accepted.front();
+    if (best.confidence < 2.2) return result;
     for (size_t i = 1; i < accepted.size(); ++i) {
         if (accepted[i].confidence >= .9 * best.confidence &&
             !SamePlace(best.pose, accepted[i].pose, 3, 20 * M_PI / 180)) {

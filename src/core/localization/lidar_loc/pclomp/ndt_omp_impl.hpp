@@ -207,7 +207,7 @@ void pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeTran
     //					<< " , yaw = " << delta_p(5) << std::endl;
 
     if (delta_p_norm == 0 || delta_p_norm != delta_p_norm) {
-      trans_probability_ = score / static_cast<double>(input_->points.size());
+      trans_probability_ = observation_score_ / static_cast<double>(input_->points.size());
       converged_         = delta_p_norm == delta_p_norm;
       return;
     }
@@ -242,7 +242,7 @@ void pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeTran
   hessian_matrix_ = hessian;
   // Store transformation probability.  The realtive differences within each scan registration are accurate
   // but the normalization constants need to be modified for it to be globally accurate
-  trans_probability_ = score / static_cast<double>(input_->points.size());
+  trans_probability_ = observation_score_ / static_cast<double>(input_->points.size());
 }
 
   #ifndef _OPENMP
@@ -357,6 +357,16 @@ double pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeDe
     hessian += hessians[i];
   }
 
+  // The line search uses the complete objective. Report the original
+  // geometric score at that pose without credit for consistency with odometry.
+  observation_score_ = score;
+  if (prior_precision_ > 0.) {
+    const Eigen::Vector3d offset = p.head<3>() - prior_center_;
+    const double w = prior_precision_ * input_->points.size();
+    score -= .5 * w * offset.squaredNorm();
+    score_gradient.head<3>() -= w * offset;
+    if (compute_hessian) hessian.diagonal().head<3>().array() -= w;
+  }
   return (score);
 }
 
