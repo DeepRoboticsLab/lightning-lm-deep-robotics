@@ -157,6 +157,45 @@ messages separately from processed scans. Online localization also retries a
 waiting LiDAR scan when IMU arrives; map matching uses the actual LIO scan-end
 timestamp rather than a substituted callback timestamp.
 
+### Interrupted inertial coverage
+
+On RoboSense with fixed extrinsics, an IMU interruption over 150 ms marks
+disconnected coverage. The filter keeps the measured timeline, including the
+last partially observed interval. Complete preceding intervals provide a
+bounded estimate of missing angular increments. If an entire two-scan
+correction interval has no readings, a rolling seven-scan point-to-plane
+registration can supply the relative turn. It uses a separate subset of
+firings and rejects incomplete windows, insufficient support and singular
+motion. Both proposals only initialize the ordinary match. Rejection, held-out
+validation, covariance and map insertion remain with the estimator.
+
+The local estimator retains its own coordinate frame. Accepted displacements
+are transported in the previous body frame. Integrals of measured specific
+force and observed velocity changes supply a slowly varying two-axis tilt
+estimate. This preserves vertical motion and does not impose a level road.
+Gyro heading corrections across an entire cycle require connected inertial
+coverage. On an interruption, use the odometry increments and the measured
+closure instead of distributing a shared angular rate across the break.
+
+### Verifying the last viewpoint before saving
+
+After the sensor and loop queues drain, an export without accepted graph
+closures may have one unambiguous check and end before the next scheduled
+query. Only the last, single-anchor check is eligible. With 4–14 additional
+keyframes and at least one metre of motion, fit the same crossing again
+without any of these later scans. The predicted transform must improve
+both matching directions on the withheld scans and beat the alternative
+registrations. The last keyframe then has to pass the usual three-fold
+test. Its transformation must agree with both earlier estimates when
+transported to the final viewpoint.
+
+The extra checks only corroborate an existing candidate. The original
+candidate remains the sole graph factor. A failed held-out test, ambiguous
+match, inconsistent motion or loss of geometric support preserves the
+original trajectory. MAP_SUFFIX and MAP_SUFFIX_FOLD report this decision
+separately from the online loop history. There is no assumption that the
+robot returns to its start.
+
 ### Optional mapping input recording
 
 `--record_bag` snapshots synchronized input groups immediately before the shared
@@ -170,8 +209,18 @@ not included. This avoids a second subscriber with a different DDS loss pattern.
 `SlamInput` stores float XYZ/intensity arrays, double point offsets and IMU values,
 exact scan bounds, format version and sequence ID. The ordinary SQLite/CDR bag
 has one synchronized-group message per consumed scan. Its timestamp is scan end,
-increased by one nanosecond only when needed to preserve sequence ordering; the
-native double acquisition times inside the message remain unchanged. Debug replay
+adjusted only as needed to preserve sequence ordering. The native double
+acquisition times inside the message remain unchanged.
+
+A standalone group keeps version 1. A group with an independent motion input
+uses version 2 and follows the matching `/lightning/scan_motion` record by one
+nanosecond. The companion contains the two acquisition times, measured relative
+rotation vector and displacement, minimum match count and conditioning indicator.
+The queue budget includes this fixed-size input. No unused raw returns or map
+poses are recorded. Replay checks sequence, timing and validity and rejects a
+missing, duplicate or unpaired observation. Legacy version 1 bags remain readable.
+
+Debug replay
 uses those values and groups through `RunSynchronized`, without running point
 selection or synchronization a second time. It is an offline mapping input format,
 not a replacement for a raw driver bag or a reproduction of thread scheduling.

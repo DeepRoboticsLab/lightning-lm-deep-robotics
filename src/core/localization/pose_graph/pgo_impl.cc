@@ -3,6 +3,7 @@
 #include "core/opti_algo/algo_select.h"
 #include "core/robust_kernel/robust_kernel_all.h"
 
+#include <algorithm>
 #include <boost/format.hpp>
 #include <cassert>
 #include <cmath>
@@ -42,6 +43,14 @@ std::string print_info(const std::vector<T>& edges, double th = 0) {
     return std::string("");
 }
 
+std::shared_ptr<miao::Optimizer> NewWindowOptimizer() {
+    miao::OptimizerConfig config(miao::AlgorithmType::LEVENBERG_MARQUARDT,
+                                 miao::LinearSolverType::LINEAR_SOLVER_SPARSE_EIGEN, false);
+    config.incremental_mode_ = true;
+    config.max_vertex_size_ = PGOImpl::Options::PGO_MAX_FRAMES;
+    return miao::SetupOptimizer<6, 3>(config);
+}
+
 }  // namespace
 
 /// alias for pgo option
@@ -58,17 +67,26 @@ PGOImpl::PGOImpl(Options options) {
     set6dnoise(lidar_odom_rel_noise_, options_.lidar_odom_pos_noise, options_.lidar_odom_ang_noise);
     set6dnoise(dr_rel_noise_, options_.dr_pos_noise, options_.dr_ang_noise);
 
-    // Setup solver
-    miao::OptimizerConfig config(miao::AlgorithmType::LEVENBERG_MARQUARDT,
-                                 miao::LinearSolverType::LINEAR_SOLVER_SPARSE_EIGEN, false);
-    config.incremental_mode_ = true;
-    config.max_vertex_size_ = options_.PGO_MAX_FRAMES;
-    optimizer_ = miao::SetupOptimizer<6, 3>(config);
+    optimizer_ = NewWindowOptimizer();
 }
 
 bool PGOImpl::Reset() {
     LOG(WARNING) << "PGO is reset";
     CleanProblem();
+    // The incremental block layout belongs to a single recording. Clearing
+    // the graph alone leaves the previous solver dimensions allocated.
+    optimizer_ = NewWindowOptimizer();
+    dr_pose_queue_.clear();
+    lidar_odom_pose_queue_.clear();
+    lidar_loc_pose_queue_.clear();
+    output_pose_queue_.clear();
+    result_ = LocalizationResult{};
+    accumulated_frame_id_ = 0;
+    is_in_map_ = false;
+    lidar_odom_valid_ = true;
+    lidar_odom_valid_cnt_ = 0;
+    lidar_odom_conflict_with_dr_ = false;
+    lidar_odom_conflict_with_dr_cnt_ = 0;
     frames_.clear();
     frames_by_id_.clear();
     current_frame_ = nullptr;
@@ -110,7 +128,6 @@ void PGOImpl::AddPGOFrame(std::shared_ptr<PGOFrame> pgo_frame) {
 
     pgo_frame->frame_id_ = accumulated_frame_id_++;
     current_frame_ = pgo_frame;
-    frames_by_id_.emplace(pgo_frame->frame_id_, pgo_frame);
 
     // 由于到达时间可能不一致，最好是插到正确的位置（仅限多线程，单线程没这问题）
     // 2023-02-16：在唯一触发源唯一的情况下，无需考虑到达时间不一致问题
@@ -158,8 +175,6 @@ bool PGOImpl::AssignLidarOdomPoseIfNeeded(std::shared_ptr<PGOFrame> frame) {
             frame->lidar_odom_valid_ = true;
             frame->lidar_odom_pose_ = interp_pose;
             frame->lidar_odom_vel_ = interp_vel_b;
-            static int counts = 0;
-            ++counts;
             return true;
 
         } else {
@@ -197,9 +212,6 @@ bool PGOImpl::AssignDRPoseIfNeeded(std::shared_ptr<PGOFrame> frame) {
             frame->dr_valid_ = true;
             frame->dr_pose_ = interp_pose;
             frame->dr_vel_b_ = interp_vel_b;
-            static int counts = 0;
-            ++counts;
-            // LOG(INFO) << "PGO interp DR  success - " << counts << " times.";
             return true;
         } else {
             // DR理论上应该比 lidarloc 快。
@@ -298,7 +310,23 @@ void PGOImpl::AddVertex() {
     /// NOTE: 在incremental模式下，optimizer可能会修改顶点的ID（需要代替过去的某个顶点），
     /// 这导致顶点ID与frame_id对应不上。这里我们将frame_id改成顶点ID
     current_frame_->frame_id_ = v->GetId();
+    frames_by_id_[current_frame_->frame_id_] = current_frame_;
 
+    // The optimizer has already retired one slot and its incident factors.
+    // Keep only live graph objects in the diagnostic views.
+    if (vertices_.size() >= options_.PGO_MAX_FRAMES) {
+        const auto& live = optimizer_->GetEdges();
+        const auto prune = [&live](auto& factors) {
+            factors.erase(std::remove_if(factors.begin(), factors.end(),
+                                         [&live](const auto& edge) { return live.count(edge) == 0; }),
+                          factors.end());
+        };
+        prune(lidar_loc_edges_);
+        prune(lidar_odom_edges_);
+        prune(dr_edges_);
+        prune(prior_edges_);
+        vertices_.erase(vertices_.begin());
+    }
     vertices_.emplace_back(v);
 }
 
@@ -341,20 +369,10 @@ void PGOImpl::AddLidarLocFactors() {
 }
 
 void PGOImpl::AddLidarOdomFactors() {
-    size_t num = lo_relative_constraints_num_;
-
-    // 该循环负责在不直接相邻的帧之间也添加相对位姿约束，每一帧最多向后找‘num’帧；这个策略让graph更稳定
-    for (auto iter = frames_.rbegin(); iter != frames_.rend(); ++iter) {
-        auto frame = *iter;
-        if (frame == current_frame_) {
-            continue;
-        }
-
-        if ((current_frame_->frame_id_ - frame->frame_id_) >= num) {
-            continue;
-        }
-
-        auto pre_key_frame = frame;
+    // Optimizer slot IDs wrap. Use chronological order for frame age.
+    const size_t span = lo_relative_constraints_num_;
+    for (size_t age = 1; age < frames_.size() && age < span; ++age) {
+        const auto& pre_key_frame = frames_[frames_.size() - 1 - age];
         auto cur_key_frame = current_frame_;
         if (!pre_key_frame->lidar_odom_valid_ || !cur_key_frame->lidar_odom_valid_) {
             continue;
@@ -401,18 +419,10 @@ void PGOImpl::AddLidarOdomFactors() {
 }
 
 void PGOImpl::AddDRFactors() {
-    size_t num = dr_relative_constraints_num_;
-    for (auto iter = frames_.rbegin(); iter != frames_.rend(); ++iter) {
-        auto frame = *iter;
-        if (frame == current_frame_) {
-            continue;
-        }
-
-        if ((current_frame_->frame_id_ - frame->frame_id_) >= num) {
-            continue;
-        }
-
-        auto pre_key_frame = frame;
+    // Optimizer slot IDs wrap. Use chronological order for frame age.
+    const size_t span = dr_relative_constraints_num_;
+    for (size_t age = 1; age < frames_.size() && age < span; ++age) {
+        const auto& pre_key_frame = frames_[frames_.size() - 1 - age];
         auto cur_key_frame = current_frame_;
 
         if (!pre_key_frame->dr_valid_ || !cur_key_frame->dr_valid_) {
@@ -544,7 +554,7 @@ void PGOImpl::CollectOptimizationStatistics() {
     }
 
     // 打印必要的误差信息(lidarOdom的error大于0为有效，否则invalid)
-    static std::stringstream ss;
+    std::stringstream ss;
     std::string lo_error_vert = "invalid", lo_error_hori = "invalid";
     ss << std::fixed << std::setprecision(3);
     if (result_.lidar_odom_error_vert_ > 0) {

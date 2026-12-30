@@ -19,8 +19,12 @@
 namespace lightning {
 namespace {
 using Input = msg::SlamInput;
+struct Item {
+    Input group;
+    msg::ScanMotion motion;
+};
 size_t Bytes(const Input& input) {
-    return sizeof(Input) + 4 * input.xyzi.size() + 8 * (input.point_time_ms.size() + input.imu.size());
+    return sizeof(Item) + 4 * input.xyzi.size() + 8 * (input.point_time_ms.size() + input.imu.size());
 }
 bool FiniteTime(double time) { return std::isfinite(time) && time >= 0 && time < 9e9; }
 }
@@ -33,7 +37,8 @@ struct SlamRecorder::Impl {
     bool stopping = false, finished = false;
     std::mutex mutex;
     std::condition_variable wake;
-    std::deque<std::shared_ptr<Input>> queue;
+    uint64_t motions = 0;
+    std::deque<std::shared_ptr<Item>> queue;
     std::unique_ptr<rosbag2_cpp::Writer> writer;
     std::thread worker;
 
@@ -51,7 +56,8 @@ struct SlamRecorder::Impl {
         YAML::Node status;
         {
             std::lock_guard<std::mutex> lock(mutex);
-            status["format_version"] = 1;
+            status["format_version"] = 2;
+            status["written_scan_motions"] = motions;
             status["state"] = complete ? "complete" : (failure.empty() ? "recording" : "incomplete");
             status["complete"] = complete;
             status["error"] = failure;
@@ -75,33 +81,41 @@ struct SlamRecorder::Impl {
     void WriteLoop() noexcept {
         try {
             rclcpp::Serialization<Input> serialization;
+            rclcpp::Serialization<msg::ScanMotion> auxiliary;
             auto last_status = std::chrono::steady_clock::now();
             int64_t last_stamp = 0;
             while (true) {
-                std::shared_ptr<Input> input;
+                std::shared_ptr<Item> item;
                 {
                     std::unique_lock<std::mutex> lock(mutex);
                     wake.wait(lock, [&] { return stopping || !failure.empty() || !queue.empty(); });
                     if (queue.empty()) break;
-                    input = std::move(queue.front());
+                    item = std::move(queue.front());
                     queue.pop_front();
                 }
-                // All serialization and storage work runs off the sensor worker.
-                auto serialized = std::make_shared<rclcpp::SerializedMessage>();
-                serialization.serialize_message(input.get(), serialized.get());
-                auto bag = std::make_shared<rosbag2_storage::SerializedBagMessage>();
-                bag->topic_name = SlamRecorder::Topic;
-                // Maintain sequence if unusual scan spans overlap. Exact native
-                // doubles remain in the message; never use these bag times in LIO.
-                last_stamp = std::max(last_stamp + 1, static_cast<int64_t>(input->lidar_end_time * 1e9));
-                bag->time_stamp = last_stamp;
-                bag->serialized_data = std::shared_ptr<rcutils_uint8_array_t>(
-                    new rcutils_uint8_array_t(serialized->get_rcl_serialized_message()),
-                    [serialized](rcutils_uint8_array_t* data) { delete data; });
-                writer->write(bag);
+                const auto* input = &item->group;
+                const bool paired = input->version == 2;
+                // Preserve order even on overlapping sweeps. These integer
+                // storage times are never fed back to the estimator.
+                last_stamp = std::max(last_stamp + 1 + int(paired),
+                                      static_cast<int64_t>(input->lidar_end_time * 1e9));
+                auto emit = [&](auto& codec, const auto* value, const char* topic, int64_t stamp) {
+                    auto serialized = std::make_shared<rclcpp::SerializedMessage>();
+                    codec.serialize_message(value, serialized.get());
+                    auto bag = std::make_shared<rosbag2_storage::SerializedBagMessage>();
+                    bag->topic_name = topic;
+                    bag->time_stamp = stamp;
+                    bag->serialized_data = std::shared_ptr<rcutils_uint8_array_t>(
+                        new rcutils_uint8_array_t(serialized->get_rcl_serialized_message()),
+                        [serialized](rcutils_uint8_array_t* data) { delete data; });
+                    writer->write(bag);
+                };
+                if (paired) emit(auxiliary, &item->motion, SlamRecorder::MotionTopic, last_stamp - 1);
+                emit(serialization, input, SlamRecorder::Topic, last_stamp);
                 {
                     std::lock_guard<std::mutex> lock(mutex);
                     ++written;
+                    if (paired) ++motions;
                     imu_written += input->imu.size() / 7;
                     points_written += input->point_time_ms.size();
                     if (written == 1) first_time = input->lidar_begin_time;
@@ -149,6 +163,9 @@ SlamRecorder::SlamRecorder(const std::string& directory, const std::string& conf
     topic.type = "lightning/msg/SlamInput";
     topic.serialization_format = "cdr";
     out.writer->create_topic(topic);
+    topic.name = MotionTopic;
+    topic.type = "lightning/msg/ScanMotion";
+    out.writer->create_topic(topic);
     out.worker = std::thread([&out] { out.WriteLoop(); });
     console::Event("Recording SLAM inputs: " + storage.uri);
 }
@@ -161,13 +178,27 @@ void SlamRecorder::Record(const MeasureGroup& input) noexcept {
     ++out.consumed;
     if (!out.failure.empty() || out.stopping) return;
     try {
-        if (!input.scan_ || !FiniteTime(input.lidar_begin_time_) || !FiniteTime(input.lidar_end_time_))
+        if (!input.scan_ || !FiniteTime(input.lidar_begin_time_) || !FiniteTime(input.lidar_end_time_) ||
+            input.lidar_end_time_ < input.lidar_begin_time_)
             throw std::runtime_error("invalid synchronized scan");
-        const size_t bytes = sizeof(Input) + input.scan_->size() * 24 + input.imu_.size() * 56;
+        const size_t bytes = sizeof(Item) + input.scan_->size() * 24 + input.imu_.size() * 56;
         if (bytes > out.limit || out.pending_bytes > out.limit - bytes)
             throw std::runtime_error("disk writer fell behind the bounded recording buffer");
-        auto message = std::make_shared<Input>();
-        message->version = 1;
+        auto item = std::make_shared<Item>();
+        auto* message = &item->group;
+        message->version = input.motion_ ? 2 : 1;
+        if (input.motion_) {
+            const auto& x = *input.motion_;
+            if (!x.Valid(input.lidar_end_time_) || !input.imu_.empty())
+                throw std::runtime_error("invalid scan motion");
+            item->motion.sequence = out.consumed - 1;
+            item->motion.start = x.start;
+            item->motion.end = x.end;
+            item->motion.turn = x.turn;
+            item->motion.translation = x.translation;
+            item->motion.support = x.support;
+            item->motion.pivot = x.pivot;
+        }
         message->sequence = out.consumed - 1;
         message->lidar_begin_time = input.lidar_begin_time_;
         message->lidar_end_time = input.lidar_end_time_;
@@ -183,7 +214,7 @@ void SlamRecorder::Record(const MeasureGroup& input) noexcept {
                 imu->linear_acceleration.x(), imu->linear_acceleration.y(), imu->linear_acceleration.z(),
                 imu->angular_velocity.x(), imu->angular_velocity.y(), imu->angular_velocity.z()});
         }
-        out.queue.push_back(std::move(message));
+        out.queue.push_back(std::move(item));
         out.pending_bytes += bytes;
         out.peak_bytes = std::max(out.peak_bytes, out.pending_bytes);
         out.wake.notify_one();
@@ -211,13 +242,19 @@ bool SlamRecorder::Finish() {
     return out.failure.empty();
 }
 
-MeasureGroup SlamRecorder::Decode(const msg::SlamInput& input) {
-    if (input.version != 1 || input.xyzi.size() % 4 || input.imu.size() % 7 ||
+MeasureGroup SlamRecorder::Decode(const msg::SlamInput& input, const msg::ScanMotion* motion) {
+    if (input.version != (motion ? 2u : 1u) || input.xyzi.size() % 4 || input.imu.size() % 7 ||
         input.xyzi.size() / 4 != input.point_time_ms.size() ||
         !FiniteTime(input.lidar_begin_time) || !FiniteTime(input.lidar_end_time) ||
         input.lidar_end_time < input.lidar_begin_time)
         throw std::runtime_error("invalid recorded SLAM input layout/version/times");
     MeasureGroup group;
+    if (motion) {
+        ScanMotion m{motion->start, motion->end, motion->turn, motion->translation, motion->support, motion->pivot};
+        if (motion->sequence != input.sequence || !m.Valid(input.lidar_end_time) || !input.imu.empty())
+            throw std::runtime_error("inconsistent scan motion in recording");
+        group.motion_ = m;
+    }
     group.lidar_begin_time_ = input.lidar_begin_time;
     group.lidar_end_time_ = input.lidar_end_time;
     group.scan_.reset(new PointCloudType);

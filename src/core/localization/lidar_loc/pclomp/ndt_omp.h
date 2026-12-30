@@ -154,6 +154,13 @@ class NormalDistributionsTransform : public pcl::Registration<PointSource, Point
    */
   inline double getTransformationProbability() const { return (trans_probability_); }
 
+  // Optional Gaussian prior expressed in target coordinates. Precision is
+  // per source point so that subsampling does not change the balance.
+  inline void setTranslationPrior(const Eigen::Vector3d &center, double precision) {
+    prior_center_ = center;
+    prior_precision_ = precision;
+  }
+
   /** \brief Get the number of iterations required to calculate alignment.
    * \return final number of iterations
    */
@@ -443,6 +450,9 @@ class NormalDistributionsTransform : public pcl::Registration<PointSource, Point
   /** \brief The probability score of the transform applied to the input cloud, Equation 6.9 and 6.10 [Magnusson
    * 2009]. */
   double trans_probability_;
+  Eigen::Vector3d prior_center_ = Eigen::Vector3d::Zero();
+  double prior_precision_ = 0.;
+  double observation_score_ = 0.;
 
   /** \brief Precomputed Angular Gradient
    *

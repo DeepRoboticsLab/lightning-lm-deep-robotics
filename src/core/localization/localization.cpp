@@ -1,6 +1,7 @@
 #include <pcl/common/transforms.h>
 #include <pcl_conversions/pcl_conversions.h>
 #include <future>
+#include <stdexcept>
 
 #include "core/localization/lidar_loc/lidar_loc.h"
 #include "core/localization/localization.h"
@@ -138,22 +139,29 @@ void Localization::ProcessLivoxLidarMsg(const livox_ros_driver2::msg::CustomMsg:
     ProcessBufferedLidar();
 }
 
-void Localization::ProcessBufferedLidar(bool quiet_sync) {
-    if (!lio_->Run(quiet_sync)) {
+void Localization::ProcessBufferedLidar(bool quiet_sync, bool flush) {
+    bool updated = false;
+    if (!lio_->Next(updated, flush)) {
+        if (!quiet_sync) LOG(INFO) << "Waiting for synchronized LiDAR/IMU input";
         return;
     }
+    do {
+        if (updated) ProcessSynchronizedLidar();
+    } while (lio_->Next(updated, flush));
+}
 
+void Localization::ProcessSynchronizedLidar() {
     auto lo_state = lio_->GetState();
 
     // The IMU predictor is first anchored by this scan. Supply that exact anchor
     // before matching; later IMU callbacks provide the prediction history.
     if (last_match_time_ < 0) {
         lidar_loc_->ProcessDR(lo_state);
-        pgo_->ProcessDR(lo_state);
+        pgo_->ProcessDR(propagation_.Anchor(lo_state));
     }
 
     lidar_loc_->ProcessLO(lo_state);
-    pgo_->ProcessLidarOdom(lo_state);
+    pgo_->ProcessLidarOdom(LidarPropagation::Sensor(lo_state));
 
     // Keep odometry at sensor rate; bound only the more expensive map match.
     if (last_match_time_ >= 0 && lo_state.timestamp_ >= last_match_time_ &&
@@ -187,7 +195,11 @@ void Localization::ProcessBufferedLidar(bool quiet_sync) {
 }
 
 void Localization::LidarLocProcCloud(CloudPtr scan_undist) {
-    last_match_time_ = lio_->GetState().timestamp_;
+    const auto odom = lio_->GetState();
+    last_match_time_ = odom.timestamp_;
+    const SE3 local_laser = odom.GetPose() * SE3(odom.offset_R_lidar_, odom.offset_t_lidar_);
+    LOG(INFO) << std::setprecision(17) << "LOC_REQUEST " << last_match_time_ << " "
+              << local_laser.translation().transpose() << " " << local_laser.unit_quaternion().coeffs().transpose();
     if (!TryGlobalInitialization(scan_undist)) {
         ++match_count_;
         console::State("searching map: waiting for confirmation");
@@ -247,8 +259,9 @@ bool Localization::TryGlobalInitialization(const CloudPtr& scan) {
     const auto lo = lio_->GetState();
     // Both the query pose and propagation use LiDAR coordinates at scan end.
     const SE3 local_lidar = lo.GetPose() * SE3(lo.offset_R_lidar_, lo.offset_t_lidar_);
-    if (!state.pending.valid() &&
-        (state.last_query_stamp < 0 || lo.timestamp_ - state.last_query_stamp >= .5)) {
+    const auto submit_if_due = [&]() {
+        const bool due = state.last_query_stamp < 0 || lo.timestamp_ - state.last_query_stamp >= .5;
+        if (!due || state.pending.valid()) return;
         state.last_query_stamp = lo.timestamp_;
         state.query_lio = local_lidar;
         // A single owned scan and worker bound memory. Online sensor processing
@@ -256,10 +269,15 @@ bool Localization::TryGlobalInitialization(const CloudPtr& scan) {
         CloudPtr owned(new PointCloudType(*scan));
         state.pending = std::async(options_.online_mode_ ? std::launch::async : std::launch::deferred,
                                    [&state, owned]() { return state.search->Search(owned); });
-    }
+    };
+    submit_if_due();
     if (state.pending.valid() && (!options_.online_mode_ ||
         state.pending.wait_for(std::chrono::seconds(0)) == std::future_status::ready)) {
         const auto candidate = state.pending.get();
+        // Associate asynchronous hypothesis counts with the acquisition time
+        // of the original query, not the scan that polls the future.
+        LOG(INFO) << std::setprecision(17) << "LOC_QUERY " << state.last_query_stamp << " " << candidate.tried
+                  << " " << candidate.refined << " " << candidate.valid << " " << lo.timestamp_;
         if (!candidate.valid) {
             state.confirmations = 0;
         } else {
@@ -279,7 +297,13 @@ bool Localization::TryGlobalInitialization(const CloudPtr& scan) {
             LOG(INFO) << "Global initialization confirmation " << state.confirmations << "/3";
         }
     }
-    if (state.confirmations < 3) return false;
+    if (state.confirmations < 3) {
+        // If a completed online query occupied this scan's launch slot,
+        // immediately reuse it. The old result has already been associated
+        // with its own timestamp and pose. Never run two workers at once.
+        if (options_.online_mode_) submit_if_due();
+        return false;
+    }
     // Revalidate on the latest scan. Never publish the older worker result as
     // though it belonged to a newer scan, and never use the map-start fallback.
     lidar_loc_->SetInitialPose(state.map_from_lio * local_lidar);
@@ -293,6 +317,7 @@ void Localization::ProcessIMUMsg(IMUPtr imu) {
         return;
     }
 
+    if (!imu) return;
     double this_imu_time = imu->timestamp;
     if (last_imu_time_ > 0 && this_imu_time < last_imu_time_) {
         LOG(WARNING) << "IMU 时间异常：" << this_imu_time << ", last: " << last_imu_time_;
@@ -302,8 +327,14 @@ void Localization::ProcessIMUMsg(IMUPtr imu) {
     /// 里程计处理IMU
     ++imu_messages_;
     if (!options_.online_mode_) console::ReceivedImu();
-    lio_->ProcessIMU(imu);
-    if (options_.online_mode_) ProcessBufferedLidar(true);
+    const NavState before = lio_->GetIMUState();
+    if (!lio_->ProcessIMU(imu)) return;
+    const NavState predicted = lio_->GetIMUState();
+    // The IMU sample that completes a scan must already be available to
+    // interpolate the independent prediction at the scan end. If LiDAR
+    // arrives last this sample is already in the prediction history.
+    lidar_loc_->ProcessDR(predicted);
+    ProcessBufferedLidar(true);
 
     /// 这里需要 IMU predict，否则没法process DR了
     auto dr_state = lio_->GetIMUState();
@@ -327,8 +358,7 @@ void Localization::ProcessIMUMsg(IMUPtr imu) {
     //           << dr_state.GetPose().translation().transpose()
     //           << ", q=" << dr_state.GetPose().unit_quaternion().coeffs().transpose();
 
-    lidar_loc_->ProcessDR(dr_state);
-    pgo_->ProcessDR(dr_state);
+    pgo_->ProcessDR(propagation_.Advance(before, predicted, dr_state));
 }
 
 // void Localization::ProcessOdomMsg(const nav_msgs::msg::Odometry::SharedPtr odom_msg) {
@@ -362,6 +392,16 @@ void Localization::ProcessIMUMsg(IMUPtr imu) {
 //     lidar_loc_->ProcessDR(dr_state);
 //     pgo_->ProcessDR(dr_state);
 // }
+
+void Localization::FinishRecording() {
+    UL lock(global_mutex_);
+    if (options_.online_mode_) throw std::logic_error("A live sensor stream has no recording boundary");
+    if (finished_) return;
+    // There is no later IMU callback to release the last sweep. As in SLAM,
+    // bypass only the wait for a future message, never the observation gates.
+    if (lio_ && lidar_loc_ && pgo_) ProcessBufferedLidar(true, true);
+    Finish();
+}
 
 void Localization::Finish() {
     if (finished_) return;

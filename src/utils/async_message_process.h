@@ -53,6 +53,18 @@ class AsyncMessageProcess {
     void Quit();
     void WaitUntilIdle();
 
+    struct QueueStats {
+        size_t submitted = 0, finished = 0, dropped = 0, pending = 0, peak = 0, peak_bytes = 0;
+        bool active = false;
+    };
+    QueueStats Statistics() {
+        UL lock(mutex_);
+        auto out = stats_;
+        out.pending = msg_buffer_.size();
+        out.active = processing_;
+        return out;
+    }
+
     /// 清空跳帧计数器，下一个数据会立即执行
     void CleanSkipCnt();
 
@@ -70,6 +82,7 @@ class AsyncMessageProcess {
     std::condition_variable cv_msg_;
     std::condition_variable cv_idle_;
     bool processing_ = false;
+    QueueStats stats_;
     struct Entry { T message; size_t bytes; };
     std::deque<Entry> msg_buffer_;
     size_t queued_bytes_ = 0;
@@ -121,6 +134,7 @@ void AsyncMessageProcess<T>::ProcLoop() {
 
         custom_func_(entry.message);
         lock.lock();
+        ++stats_.finished;
         processing_ = false;
         cv_idle_.notify_all();
     }
@@ -141,7 +155,9 @@ void AsyncMessageProcess<T>::AddMessage(const T& msg, size_t bytes) {
         skip_cnt_ = skip_cnt_ % skip_num_;
     }
 
+    ++stats_.submitted;
     if (bytes > max_bytes_ || max_size_ == 0) {
+        ++stats_.dropped;
         LOG(ERROR) << name_ << " queue overflow: message exceeds queue limit";
         return;
     }
@@ -154,8 +170,11 @@ void AsyncMessageProcess<T>::AddMessage(const T& msg, size_t bytes) {
     }
     if (dropped) LOG(ERROR) << name_ << " queue overflow: dropped " << dropped
                             << " oldest messages; reduce input rate or processing load";
+    stats_.dropped += dropped;
     msg_buffer_.push_back({msg, bytes});
     queued_bytes_ += bytes;
+    if (stats_.peak < msg_buffer_.size()) stats_.peak = msg_buffer_.size();
+    if (stats_.peak_bytes < queued_bytes_) stats_.peak_bytes = queued_bytes_;
     cv_msg_.notify_one();
 }
 

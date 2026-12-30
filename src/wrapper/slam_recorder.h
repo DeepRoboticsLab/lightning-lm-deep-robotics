@@ -4,6 +4,7 @@
 #include <string>
 #include "common/measure_group.h"
 #include "lightning/msg/slam_input.hpp"
+#include "lightning/msg/scan_motion.hpp"
 
 namespace lightning {
 
@@ -12,12 +13,13 @@ namespace lightning {
 class SlamRecorder {
  public:
     static constexpr const char* Topic = "/lightning/slam_input";
+    static constexpr const char* MotionTopic = "/lightning/scan_motion";
     SlamRecorder(const std::string& directory, const std::string& config,
                  size_t max_bytes = 64 * 1024 * 1024);
     ~SlamRecorder();
     void Record(const MeasureGroup& input) noexcept;
     bool Finish();
-    static MeasureGroup Decode(const msg::SlamInput& input);
+    static MeasureGroup Decode(const msg::SlamInput& input, const msg::ScanMotion* motion = nullptr);
 
  private:
     struct Impl;

@@ -18,7 +18,12 @@ struct PointXYZIT {
     PCL_ADD_POINT4D
     PCL_ADD_INTENSITY
     double timestamp;
-    PointXYZIT() {}
+    // PCL centroids aggregate XYZ and intensity only. Never serialize
+    // uninitialized storage as an acquisition time on derived map points.
+    PointXYZIT() : timestamp(0.0) {
+        x = y = z = intensity = 0.f;
+        data[3] = 1.f;
+    }
     EIGEN_MAKE_ALIGNED_OPERATOR_NEW
 };
 

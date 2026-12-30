@@ -11,6 +11,7 @@
 #include "pclomp/voxel_grid_covariance_omp_impl.hpp"
 
 #include "core/localization/lidar_loc/lidar_loc.h"
+#include "core/registration/surfel_alignment.h"
 #include "glog/logging.h"
 #include "io/file_io.h"
 #include "io/yaml_io.h"
@@ -288,9 +289,63 @@ bool LidarLoc::YawSearch(SE3& pose, double& confidence, CloudPtr input, CloudPtr
 bool LidarLoc::RefineInitialCandidate(const CloudPtr& input, SE3& pose, double& confidence) {
     assert(!loc_inited_);
     map_->LoadOnPose(pose);
-    RefreshMap(true);
+    RefreshMap();
     CloudPtr output(new PointCloudType);
     return Localize(pose, confidence, input, output);
+}
+
+bool LidarLoc::ProposeNeighbour(const CloudPtr& input, const CloudPtr& sampled, SE3& pose, double& confidence) {
+    map_->LoadOnPose(pose);
+    RefreshMap();
+    registration::Points target, scan;
+    {
+        UL lock(match_mutex_);
+        const auto& leaves = pcl_ndt_->getTargetGrid().getLeaves();
+        const auto center = pose.translation().cast<float>().eval();
+        size_t available = 0;
+        for (const auto& [key, leaf] : leaves)
+            if ((key.cast<float>() - center).squaredNorm() < 24.f * 24.f) available += leaf.points_.size();
+        const size_t stride = std::max<size_t>(1, (available + 119999) / 120000);
+        size_t i = 0;
+        target.reserve(available / stride + 1);
+        for (const auto& [key, leaf] : leaves) {
+            if ((key.cast<float>() - center).squaredNorm() >= 24.f * 24.f) continue;
+            for (const auto& point : leaf.points_) if (i++ % stride == 0) target.push_back(point);
+        }
+    }
+    scan.reserve(input->size());
+    for (const auto& point : *input) scan.emplace_back(point.getVector3fMap());
+    registration::Search s;
+    s.initial = pose;
+    s.origin = pose.translation();
+    // Search the same positional neighbourhood as the distinct-place test.
+    s.radius = 3.;
+    s.yaw = .18;
+    s.altitude = .8;
+    s.hypotheses = 7;
+    const auto match = registration::Align(target, scan, s);
+    const SE3 step = pose.inverse() * match.pose;
+    LOG(INFO) << "LOC_BASIN " << match.valid << " " << target.size() << " " << scan.size() << " " << match.used
+              << " " << match.tested << " " << match.support << " " << match.alternative << " " << match.median
+              << " " << match.information << " " << step.translation().norm() << " " << step.so3().log().norm()
+              << " " << pose.translation().transpose() << " " << match.pose.translation().transpose();
+    if (!match.valid) return false;
+    if (step.translation().norm() <= options_.lidar_loc_odom_th_ && step.so3().log().norm() < .10) return false;
+    // A nearby repeated structure may attract successive NDT updates.
+    // Test the independent mode with the same NDT cloud and confidence
+    // threshold. Never turn a surface-only fit into a confirmed match.
+    if (step.translation().norm() >= 3. || step.so3().log().norm() >= 20. * M_PI / 180.) return false;
+    SE3 proposal = match.pose;
+    double score = 0.;
+    const bool refined = RefineInitialCandidate(sampled, proposal, score);
+    const SE3 delta = match.pose.inverse() * proposal;
+    LOG(INFO) << "LOC_RECHECK " << refined << " " << score << " " << delta.translation().norm()
+              << " " << delta.so3().log().norm() << " " << proposal.translation().transpose();
+    if (!refined || delta.translation().norm() > options_.lidar_loc_odom_th_ || delta.so3().log().norm() >= .10)
+        return false;
+    pose = proposal;
+    confidence = score;
+    return true;
 }
 
 bool LidarLoc::InitWithFP(CloudPtr input, const SE3& fp_pose) {
@@ -844,6 +899,19 @@ bool LidarLoc::Localize(SE3& pose, double& confidence, CloudPtr input, CloudPtr 
         ndt = pcl_ndt_;
     }
 
+    // The optimizer may approach a neighbouring bay from any seed. Give
+    // all tracking seeds the same measured motion prior. The initialization
+    // searches and coarse escape pass remain independent of odometry.
+    Vec3d center = Vec3d::Zero();
+    double precision = 0.;
+    if (loc_inited_ && !use_rough_res && current_lo_pose_set_ && last_lo_pose_set_ && !match_fail_count_ &&
+        lo_reliable_ && options_.lidar_loc_odom_th_ > 0.) {
+        const SE3 increment = last_lo_pose_.inverse() * current_lo_pose_;
+        center = (last_abs_pose_ * increment).translation();
+        const double sigma = options_.lidar_loc_odom_th_;
+        precision = 1. / (sigma * sigma);
+    }
+    ndt->setTranslationPrior(center, precision);
     ndt->setInputSource(input);
     ndt->align(*output, guess_pose);
     trans = ndt->getFinalTransformation();
@@ -935,6 +1003,14 @@ bool LidarLoc::LocInited() {
     return loc_inited_;
 }
 
+namespace {
+// Both prediction queues store IMU poses. The NDT state is map_T_lidar.
+// Apply the lever arm before taking increments in the tracking frame.
+SE3 LidarPose(const NavState& s) {
+    return s.GetPose() * SE3(s.offset_R_lidar_, s.offset_t_lidar_);
+}
+}  // namespace
+
 bool LidarLoc::AssignLOPose(double timestamp) {
     UL lock(lo_pose_mutex_);
     SE3 interp_pose;
@@ -947,7 +1023,7 @@ bool LidarLoc::AssignLOPose(double timestamp) {
 
     bool pose_interp_success = math::PoseInterp<NavState>(
         timestamp, lo_pose_queue_, [](const NavState& dr) { return dr.timestamp_; },
-        [](const NavState& dr) { return dr.GetPose(); }, interp_pose, best_match, 5.0);
+        LidarPose, interp_pose, best_match, 5.0);
 
     if (pose_interp_success) {
         current_lo_pose_ = interp_pose;
@@ -973,7 +1049,7 @@ bool LidarLoc::AssignDRPose(double timestamp) {
     NavState best_match;
     bool pose_interp_success = math::PoseInterp<NavState>(
         timestamp, dr_pose_queue_, [](const NavState& dr) { return dr.timestamp_; },
-        [](const NavState& dr) { return dr.GetPose(); }, interp_pose, best_match, 5.0);
+        LidarPose, interp_pose, best_match, 5.0);
 
     if (pose_interp_success) {
         parking_ = best_match.is_parking_;

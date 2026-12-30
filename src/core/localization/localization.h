@@ -11,6 +11,7 @@
 #include "common/imu.h"
 #include "common/keyframe.h"
 #include "core/localization/localization_result.h"
+#include "core/localization/lidar_propagation.h"
 
 /// 预声明
 namespace lightning {
@@ -73,6 +74,8 @@ class Localization {
 
     /// 结束，保存临时地图
     void Finish();
+    // An explicit end-of-stream, never invoked on live sensor shutdown.
+    void FinishRecording();
     bool HasAcceptedPose() const { return valid_match_count_ != 0; }
 
     /// 异步处理函数
@@ -96,7 +99,8 @@ class Localization {
 
    private:
     /// 模块  ========================================================================================================
-    void ProcessBufferedLidar(bool quiet_sync = false);
+    void ProcessBufferedLidar(bool quiet_sync = false, bool flush = false);
+    void ProcessSynchronizedLidar();
     bool TryGlobalInitialization(const CloudPtr& scan);
     struct GlobalState;
     std::unique_ptr<GlobalState> global_;
@@ -116,6 +120,7 @@ class Localization {
 
     // pose graph
     std::shared_ptr<PGO> pgo_ = nullptr;
+    LidarPropagation propagation_;
 
     // lidar localization
     std::shared_ptr<LidarLoc> lidar_loc_;

@@ -123,6 +123,7 @@ class LidarLoc {
     // For the separate, uninitialized global-search matcher. No pose acceptance,
     // recovery history or tracking state is updated while checking a hypothesis.
     bool RefineInitialCandidate(const CloudPtr& input, SE3& pose, double& confidence);
+    bool ProposeNeighbour(const CloudPtr& input, const CloudPtr& sampled, SE3& pose, double& confidence);
 
     /// 设置UI
     void SetUI(std::shared_ptr<ui::PangolinWindow> ui) { ui_ = ui; }

@@ -10,8 +10,22 @@ add_library(${PROJECT_NAME}.libs SHARED
         core/lightning_math.cc
         core/lio/eskf.cc
         core/lio/laser_mapping.cc
+        core/lio/rate_history.cc
+        core/lio/ray_window.cc
+        core/lio/reacquire.cc
+        core/lio/interrupted_sweep.cc
+        core/lio/plane_turn.cc
+        core/registration/surfel_alignment.cc
         core/lio/pointcloud_preprocess.cc
         core/loop_closing/loop_closing.cc
+        core/loop_closing/revisit_planes.cc
+        core/loop_closing/loop_registration.cc
+        core/loop_closing/crossing_review.cc
+        core/loop_closing/crossing_fit.cc
+        core/loop_closing/crossing_surfaces.cc
+        core/loop_closing/crossing_solver.cc
+        core/loop_closing/crossing_balance.cc
+        core/loop_closing/crossing_balance_math.cc
 
         core/g2p5/g2p5_map.cc
         core/g2p5/g2p5.cc
@@ -42,6 +56,7 @@ add_library(${PROJECT_NAME}.libs SHARED
         ui/ui_trajectory.cc
 
         core/system/slam.cc
+        core/system/map_epoch.cc
         core/system/loc_system.cc
 
         wrapper/bag_io.cc

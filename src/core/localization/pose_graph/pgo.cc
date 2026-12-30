@@ -1,12 +1,35 @@
 #include "pgo.h"
-#include "core/lightning_math.hpp"
+#include "common/options.h"
+#include "core/lio/imu_processing.hpp"
 #include "pgo_impl.h"
 
+#include <algorithm>
 #include <boost/format.hpp>
+#include <iterator>
 
 #include <glog/logging.h>
 
 namespace lightning::loc {
+
+namespace {
+// Samples in a DR queue share one origin. Query only inside its support.
+// Using the actual previous output time also handles scans between IMU ticks.
+bool MotionToLatest(const std::deque<NavState>& path, double start, SE3& delta) {
+    if (path.empty() || start < path.front().timestamp_ || start > path.back().timestamp_) return false;
+    const auto next = std::lower_bound(path.begin(), path.end(), start,
+                                       [](const NavState& x, double t) { return x.timestamp_ < t; });
+    SE3 reference = next->GetPose();
+    if (next->timestamp_ > start) {
+        const auto& prev = *std::prev(next);
+        const double u = (start - prev.timestamp_) / (next->timestamp_ - prev.timestamp_);
+        const SE3 a = prev.GetPose();
+        reference = SE3(a.unit_quaternion().slerp(u, reference.unit_quaternion()),
+                        (1. - u) * a.translation() + u * reference.translation());
+    }
+    delta = reference.inverse() * path.back().GetPose();
+    return true;
+}
+}  // namespace
 
 PGO::PGO() : impl_(new PGOImpl), pose_extrapolator_(new PoseExtrapolator) {
     smoother_ = std::make_shared<PoseSmoother>(pgo::pgo_smooth_factor);
@@ -47,94 +70,31 @@ void PGO::PubResult() {
         }
 
         auto result = impl_->result_;
-        ExtrapolateLocResult(result);
-        double dt = result.timestamp_ - impl_->result_.timestamp_;
+        if (!ExtrapolateLocResult(result)) return;
+        auto& history = impl_->output_pose_queue_;
+        if (!history.empty() && result.timestamp_ <= history.back().timestamp_) return;
 
-        bool extrap_success = true;
-
-        /// 利用激光定位的外推结果校验DR外推
-        if (impl_->lidar_loc_pose_queue_.size() > 5 && impl_->result_.lidar_loc_smooth_flag_ &&
-            (result.timestamp_ - impl_->lidar_loc_pose_queue_.back().timestamp_) < 0.3) {
-            SE3 recent_lidar_loc_pose = impl_->lidar_loc_pose_queue_.back().pose_;
-            /// 要求激光pose队列有效，且激光定位自身满足平滑性要求
-
-            SE3 lidar_loc_extrap_pose;  // 外推之后的激光定位位姿
-            TimedPose best_match;
-            bool interp_succ = math::PoseInterp<TimedPose>(
-                result.timestamp_, impl_->lidar_loc_pose_queue_, [](const TimedPose& tp) { return tp.timestamp_; },
-                [](const TimedPose& tp) { return tp.pose_; }, lidar_loc_extrap_pose, best_match, 1.0);
-
-            if (interp_succ) {
-                /// 检查激光定位外推结果与DR外推的差异
-
-                /// 条件1. 从激光定位指向外推结果的矢量方向 不应该与激光定位自身外推方向相差太多
-                // Vec3d v1 = result.pose_.translation() - recent_lidar_loc_pose.translation();
-                // Vec3d v2 = lidar_loc_extrap_pose.translation() - recent_lidar_loc_pose.translation();
-                // if (v1.norm() > 0.1 && v2.norm() > 0.1) {
-                //     v1.normalize();
-                //     v2.normalize();
-                //     const double theta_th = std::cos(15 * M_PI / 180.0);  // 角度阈值
-                //     if (v1.dot(v2) <= theta_th) {
-                //         /// 外推检查不通过
-                //         LOG(WARNING) << "外推检查不通过：" << result.pose_.translation().transpose() << ", "
-                //                      << lidar_loc_extrap_pose.translation().transpose() << ", dv: " << v1.dot(v2);
-                //         extrap_success = false;
-                //         result.pose_ = lidar_loc_extrap_pose;
-                //     }
-                // }
-
-                // SE3 delta = result.pose_.inverse() * lidar_loc_extrap_pose;
-                // if (fabs(delta.translation()[0]) > 0.5 || fabs(delta.translation()[1]) > 0.5 ||
-                //     delta.so3().log().norm() > 2.0 * M_PI / 180.0) {
-                //     /// 外推检查不通过
-                //     LOG(WARNING) << "外推检查不通过：" << result.pose_.translation().transpose() << ", "
-                //                  << lidar_loc_extrap_pose.translation().transpose()
-                //                  << ", ang: " << delta.so3().log().norm();
-                //     extrap_success = false;
-                //     result.pose_ = lidar_loc_extrap_pose;
-                // }
+        // Predict the smoothed pose over the same physical interval. A stale
+        // DR sample must not impose zero motion on a newer LiDAR prediction.
+        const auto& dr = impl_->dr_pose_queue_;
+        const auto& lo = impl_->lidar_odom_pose_queue_;
+        SE3 motion;
+        bool supported = false;
+        if (!history.empty()) {
+            const double previous = history.back().timestamp_;
+            if (!dr.empty() && dr.back().timestamp_ == result.timestamp_) {
+                supported = MotionToLatest(dr, previous, motion);
+            } else if (!lo.empty() && lo.back().timestamp_ == result.timestamp_ &&
+                       lo.back().lidar_odom_reliable_ && impl_->lidar_odom_valid_ &&
+                       result.timestamp_ - previous <= ImuProcess::max_sample_gap_) {
+                supported = MotionToLatest(lo, previous, motion);
             }
         }
-
-        if (!impl_->dr_pose_queue_.empty()) {
-            smoother_->PushDRPose(impl_->dr_pose_queue_.back().GetPose());
-        }
-
-        impl_->result_.timestamp_ = result.timestamp_;
-        impl_->result_.pose_ = result.pose_;
-
-        SE3 extra_pose = result.pose_;
-        smoother_->PushPose(result.pose_);
+        smoother_->PushPose(result.pose_, supported ? &motion : nullptr);
         result.pose_ = smoother_->GetPose();
-
-        // 输出force 2d
-        // common::PoseRPY RPYXYZ = common::math::SE3ToRollPitchYaw(smoother_->GetPose());
-        // RPYXYZ.roll = 0;
-        // RPYXYZ.pitch = 0;
-        // RPYXYZ.z = 0;
-        // result.pose_ = common::math::XYZRPYToSE3(RPYXYZ);
-
         high_freq_output_func_(result);
-
-        impl_->output_pose_queue_.emplace_back(result.timestamp_, result.pose_);
-        while (impl_->output_pose_queue_.size() > 1000) {
-            impl_->output_pose_queue_.pop_front();
-        }
-
-        // LOG_EVERY_N(INFO, 10) << std::fixed << "extrap: " << extra_pose.translation().transpose()
-        //                       << ", smoother: " << result.pose_.translation().transpose() << ", dt: " << dt << ", t:
-        //                       " << std::setprecision(12) << result.timestamp_;
-
-        if (!extrap_success) {
-            /// 外推失效，那么认为DR queue外推失效，清空DR队列
-            impl_->dr_pose_queue_.clear();
-
-            /// 同时清空final_output_pose，因为长时间依靠final output可能会导致发散
-            /// 所以当外推失效时，下个时刻就是激光定位+LO的pose。如果LO也失效，那就直接是激光定位的Pose
-            /// final_output_pose_.clear();
-        }
-
-        return;
+        history.emplace_back(result.timestamp_, result.pose_);
+        if (history.size() > 1000) history.pop_front();
     }
 }
 
@@ -152,14 +112,10 @@ bool PGO::ProcessDR(const NavState& dr_result) {
         }
     }
 
+    // LIO invalidates its predictor at the same sample gap. The next
+    // posterior starts a fresh DR coordinate system.
+    if (delta_timestamp > ImuProcess::max_sample_gap_) impl_->dr_pose_queue_.clear();
     impl_->dr_pose_queue_.emplace_back(dr_result);
-    if (impl_->dr_pose_queue_.size() > 1) {
-        auto curr_it = impl_->dr_pose_queue_.rbegin();
-        auto last_it = curr_it;
-        ++last_it;
-        // curr_it->delta_t_ = curr_it->timestamp_ - last_it->timestamp_;
-    }
-
     while (impl_->dr_pose_queue_.size() >= pgo::PGO_MAX_SIZE_OF_RELATIVE_POSE_QUEUE) {
         impl_->dr_pose_queue_.pop_front();
     }
@@ -180,6 +136,7 @@ bool PGO::ProcessLidarOdom(const NavState& lio_result) {
         const double last_stamp = impl_->lidar_odom_pose_queue_.back().timestamp_;
         if (lio_result.timestamp_ < last_stamp) {
             LOG(WARNING) << "当前LidarOdom定位时间戳回退，实际相减得" << lio_result.timestamp_ - last_stamp;
+            return false;
         }
     }
 
@@ -208,7 +165,7 @@ bool PGO::ProcessLidarOdom(const NavState& lio_result) {
     }
 
     /// 如果LO的时间比DR更新，则发布LO的递推结果
-    if (!impl_->dr_pose_queue_.empty() && lio_result.timestamp_ >= impl_->dr_pose_queue_.back().timestamp_ &&
+    if ((impl_->dr_pose_queue_.empty() || lio_result.timestamp_ >= impl_->dr_pose_queue_.back().timestamp_) &&
         !is_parking_) {
         PubResult();
     } else if (is_parking_ && high_freq_output_func_) {
@@ -239,20 +196,15 @@ bool PGO::ProcessLidarLoc(const LocalizationResult& loc_result) {
     }
 
     // 不允许时间回退
-    static double last_lidar_loc_timestamp = -1;
-    double lidar_loc_delta_t = loc_result.timestamp_ - last_lidar_loc_timestamp;
-    if (last_lidar_loc_timestamp > 0) {
-        if (lidar_loc_delta_t < 0) {
-            LOG(ERROR) << "lidar loc 时间回退: " << lidar_loc_delta_t;
-            return false;
-        } else {
-            last_lidar_loc_timestamp = loc_result.timestamp_;
-        }
-    } else {
-        last_lidar_loc_timestamp = loc_result.timestamp_;
+    // Different instances and new recordings do not share a clock. Only
+    // successfully inserted frames may advance this session's watermark.
+    const auto& last = impl_->last_frame_;
+    const double lidar_loc_delta_t = last ? loc_result.timestamp_ - last->timestamp_ : 0.;
+    if (lidar_loc_delta_t < 0.) {
+        LOG(ERROR) << "lidar loc time rollback: " << lidar_loc_delta_t;
+        return false;
     }
 
-    // 增加一个PGO Frame并触发一次PGO
     auto new_frame = std::make_shared<PGOFrame>();
     new_frame->timestamp_ = loc_result.timestamp_;
     new_frame->opti_pose_ = loc_result.pose_;
@@ -271,6 +223,10 @@ bool PGO::ProcessLidarLoc(const LocalizationResult& loc_result) {
         new_frame->lidar_loc_normalized_weight_ = clap_weight * Vec6d::Ones();
     }
 
+    const bool previous_odom = impl_->result_.lidar_loc_odom_error_normal_;
+    const bool previous_smooth = impl_->result_.lidar_loc_smooth_flag_;
+    const bool previous_valid = impl_->lidar_odom_valid_;
+    const int previous_count = impl_->lidar_odom_valid_cnt_;
     impl_->result_.lidar_loc_odom_error_normal_ = loc_result.lidar_loc_odom_error_normal_;
     impl_->result_.lidar_loc_smooth_flag_ = loc_result.lidar_loc_smooth_flag_;
 
@@ -290,18 +246,24 @@ bool PGO::ProcessLidarLoc(const LocalizationResult& loc_result) {
 
     LOG(INFO) << std::setprecision(14) << std::fixed << "PGO received LidarLoc ["
               << new_frame->lidar_loc_pose_.translation().transpose() << "], t=" << new_frame->timestamp_;
-    return ProcessPGOFrame(new_frame);
+    if (ProcessPGOFrame(new_frame)) return true;
+    impl_->result_.lidar_loc_odom_error_normal_ = previous_odom;
+    impl_->result_.lidar_loc_smooth_flag_ = previous_smooth;
+    impl_->lidar_odom_valid_ = previous_valid;
+    impl_->lidar_odom_valid_cnt_ = previous_count;
+    return false;
 }
 
 bool PGO::ProcessPGOFrame(std::shared_ptr<PGOFrame> frame) {
     impl_->AddPGOFrame(frame);
+    if (impl_->current_frame_ != frame) return false;
 
     impl_->lidar_loc_pose_queue_.emplace_back(impl_->result_.timestamp_, impl_->result_.pose_);
     while (impl_->lidar_loc_pose_queue_.size() > 50) {
         impl_->lidar_loc_pose_queue_.pop_front();
     }
 
-    if (!impl_->dr_pose_queue_.empty() && frame->timestamp_ >= impl_->dr_pose_queue_.back().timestamp_) {
+    if (impl_->dr_pose_queue_.empty() || frame->timestamp_ >= impl_->dr_pose_queue_.back().timestamp_) {
         PubResult();
     }
 
@@ -312,7 +274,13 @@ std::shared_ptr<PGOFrame> PGO::GetCurrentPGOFrame() const { return impl_->curren
 
 bool PGO::Reset() {
     UL lock(impl_->data_mutex_);
-    smoother_->Reset();
+    smoother_ = std::make_shared<PoseSmoother>(pgo::pgo_smooth_factor);
+    last_lidar_loc_time_ = 0.;
+    localization_unusual_count_ = 0;
+    localization_unusual_tag_ = false;
+    imu_interruption_tag_ = false;
+    is_parking_ = false;
+    parking_result_ = LocalizationResult{};
     return impl_->Reset();
 }
 
@@ -349,120 +317,35 @@ void PGO::LogWindowState() {
     //     << "   ********* ********** ********* \n";
 }
 
-bool PGO::ExtrapolateLocResult(LocalizationResult& output_result) {
-    if (!output_result.valid_) {
-        return false;
-    }
+bool PGO::ExtrapolateLocResult(LocalizationResult& result) {
+    if (!result.valid_) return false;
+    const auto& dr = impl_->dr_pose_queue_;
+    const auto& lo = impl_->lidar_odom_pose_queue_;
+    const auto& frame = impl_->current_frame_;
+    const double stamp = std::max(result.timestamp_, lo.empty() ? result.timestamp_ : lo.back().timestamp_);
+    const double lag = dr.empty() ? 0. : stamp - dr.back().timestamp_;
+    imu_interruption_tag_ = lag > imu_interruption_time_thd_;
 
-    auto& dr_pose_queue = impl_->dr_pose_queue_;
-    auto& lo_pose_queue = impl_->lidar_odom_pose_queue_;
-    SE3 interp_pose;
-    NavState best_match;
-
-    /// 确定外推的最远时间，由DR，GPS，LO中取最大者（因为这几个都可能断流）
-    double latest_time = impl_->result_.timestamp_;
-    if (!dr_pose_queue.empty() && dr_pose_queue.back().timestamp_ > latest_time) {
-        latest_time = dr_pose_queue.back().timestamp_;
-    }
-
-    if (!lo_pose_queue.empty() && lo_pose_queue.back().timestamp_ > latest_time) {
-        latest_time = lo_pose_queue.back().timestamp_;
-    }
-
-    // if (!impl_->gps_queue_.empty() && impl_->gps_queue_.back().timestamp_ > latest_time) {
-    //     latest_time = impl_->gps_queue_.back().timestamp_;
-    // }
-
-    // 其他数据源时间检测imu时间
-    if (!dr_pose_queue.empty() && latest_time - dr_pose_queue.back().timestamp_ > imu_interruption_time_thd_) {
-        imu_interruption_tag_ = true;
-        LOG(ERROR) << "长时间未获取到DR数据, IMU存在断流, 断流时间: " << latest_time - dr_pose_queue.back().timestamp_;
-    } else {
-        imu_interruption_tag_ = false;
-    }
-
-    // 用LO外推到最新时刻
-    // if (impl_->lidar_odom_valid_ && !lo_pose_queue.empty() &&
-    //     lo_pose_queue.back().timestamp_ > output_result.timestamp_) {
-    //     bool lo_interp_success = roki::common::math::PoseInterp<NavState>(
-    //         output_result.timestamp_, lo_pose_queue,
-    //         [](const NavState& nav_state) { return nav_state.timestamp_; },
-    //         [](const NavState& nav_state) { return nav_state.pose_; }, interp_pose, best_match);
-    //     if (lo_interp_success) {
-    //         SE3 pose_incre = interp_pose.inverse() * lo_pose_queue.back().pose_;
-    //         output_result.pose_ = output_result.pose_ * pose_incre;
-    //         const double time_incre = lo_pose_queue.back().timestamp_ - output_result.timestamp_;
-    //         output_result.timestamp_ = lo_pose_queue.back().timestamp_;
-    //         // 如果外推时间比较久(比如超过3s)，跟踪状态改为跟踪相对位姿
-    //         if (time_incre > 3.0) {
-    //             output_result.status_ = common::GlobalPoseStatus::FOLLOWING_LiDAR_ODOM;
-    //         }
-    //     }
-    // }
-
-    // if (impl_->lidar_odom_conflict_with_dr_ && impl_->lidar_odom_valid_) {
-    //     /// 用LO外推到DR时刻
-    //     SE3 interp_pose1, interp_pose2;
-    //     bool interp1 = common::math::PoseInterp<NavState>(
-    //         latest_time, lo_pose_queue, [](const NavState& nav_state) { return nav_state.timestamp_; },
-    //         [](const NavState& nav_state) { return nav_state.pose_; }, interp_pose1, best_match);
-    //     bool interp2 = common::math::PoseInterp<NavState>(
-    //         output_result.timestamp_, lo_pose_queue,
-    //         [](const NavState& nav_state) { return nav_state.timestamp_; },
-    //         [](const NavState& nav_state) { return nav_state.pose_; }, interp_pose2, best_match);
-    //     if (interp1 && interp2) {
-    //         SE3 pose_incre = interp_pose2.inverse() * interp_pose1;
-    //         output_result.pose_ = output_result.pose_ * pose_incre;
-    //         output_result.timestamp_ = latest_time;
-    //     }
-    // }
-
-    // 其次用DR做外推
-
-    if (!dr_pose_queue.empty() && dr_pose_queue.back().timestamp_ > output_result.timestamp_) {
-        double dr_extrap_time = dr_pose_queue.back().timestamp_ - output_result.timestamp_;  // DR 递推的时间
-
-        /// NOTE 当LO失效，lidar loc有较大延时，可能需要DR递推较久的时间
-
-        double dr_pose_inc_th = 5.0 * dr_extrap_time;  // 允许DR外推的距离
-        if (!impl_->lidar_odom_valid_) {
-            dr_pose_inc_th *= 2;  // lidar odom invalid，放宽
-        }
-        if (dr_pose_inc_th < 2.0) {
-            dr_pose_inc_th = 2.0;
-        }
-
-        bool dr_interp_success = math::PoseInterp<NavState>(
-            output_result.timestamp_, dr_pose_queue, [](const NavState& nav_state) { return nav_state.timestamp_; },
-            [](const NavState& nav_state) { return nav_state.GetPose(); }, interp_pose, best_match);
-        if (dr_interp_success) {
-            SE3 pose_incre = interp_pose.inverse() * dr_pose_queue.back().GetPose();
-
-            /// 限制此处的pose incre大小
-            // if (pose_incre.translation().norm() > dr_pose_inc_th) {
-            //     LOG(WARNING) << "pose increment is too large: " << pose_incre.translation().norm()
-            //               << ", skip extrapolate, dt=" << dr_extrap_time << ", th: " << dr_pose_inc_th;
-            //     return true;
-            // }
-
-            output_result.pose_ = output_result.pose_ * pose_incre;
-            const double time_incre = dr_pose_queue.back().timestamp_ - output_result.timestamp_;
-            output_result.timestamp_ = dr_pose_queue.back().timestamp_;
+    // Keep the optimized map pose immutable. With no overlapping DR clock,
+    // propagate it using the LiDAR-frame motion measured since that same fix.
+    if (dr.empty() || lag > ImuProcess::max_sample_gap_ || result.timestamp_ < dr.front().timestamp_) {
+        if (frame && frame->lidar_odom_valid_ && impl_->lidar_odom_valid_ && !lo.empty() &&
+            lo.back().lidar_odom_reliable_ && lo.back().timestamp_ > result.timestamp_ &&
+            lo.front().timestamp_ <= frame->timestamp_) {
+            result.pose_ = frame->opti_pose_ * frame->lidar_odom_pose_.inverse() * lo.back().GetPose();
+            result.timestamp_ = lo.back().timestamp_;
         }
     }
+    if (dr.empty() || dr.back().timestamp_ <= result.timestamp_) return true;
 
-    if (output_result.timestamp_ < (latest_time - 0.05)) {
-        /// 如果中间失效导致最新定位无法更新，那么用激光定位将其外推至最新位置
-        SE3 interp_pose_final;
-        TimedPose best_match_final;
-        if (math::PoseInterp<TimedPose>(
-                latest_time, impl_->lidar_loc_pose_queue_, [](const TimedPose& pose) { return pose.timestamp_; },
-                [](const TimedPose& pose) { return pose.pose_; }, interp_pose_final, best_match_final, 5.0)) {
-            output_result.pose_ = interp_pose_final;
-            output_result.timestamp_ = latest_time;
-        }
-    }
-
+    // At restart a sample may have a different origin. Only a recent fix
+    // or a new LO anchor can bridge to its first tick. Across a long hole,
+    // leave the last supported timestamp unchanged and wait for evidence.
+    if (dr.front().timestamp_ - result.timestamp_ > ImuProcess::max_sample_gap_) return true;
+    SE3 motion;
+    if (!MotionToLatest(dr, std::max(result.timestamp_, dr.front().timestamp_), motion)) return false;
+    result.pose_ *= motion;
+    result.timestamp_ = dr.back().timestamp_;
     return true;
 }
 

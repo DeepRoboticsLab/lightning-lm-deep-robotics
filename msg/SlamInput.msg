@@ -2,6 +2,7 @@
 # deskewing. Arrays preserve the estimator's exact float/double values and order.
 # One message per consumed scan, including IMU initialization and skipped LiDAR
 # corrections. No raw rejected points, images, TF, maps or visualization data.
+# Version 1 is standalone. Version 2 requires the preceding ScanMotion with the same sequence.
 uint32 version
 uint64 sequence
 float64 lidar_begin_time
