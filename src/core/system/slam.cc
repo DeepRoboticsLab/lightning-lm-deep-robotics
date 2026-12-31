@@ -14,9 +14,10 @@
 #include "utils/console.h"
 #include "wrapper/slam_recorder.h"
 
-#include <yaml-cpp/yaml.h>
+#include <atomic>
 #include <filesystem>
 #include <opencv2/opencv.hpp>
+#include <yaml-cpp/yaml.h>
 
 namespace lightning {
 
@@ -46,6 +47,29 @@ bool SlamSystem::Init(const std::string& yaml_path) {
         options.online_mode_ = options_.online_mode_;
         lc_ = std::make_shared<LoopClosing>(options);
         lc_->Init(yaml_path);
+        if (options_.online_mode_) {
+            auto backpressure_active = std::make_shared<std::atomic<bool>>(false);
+            lc_->SetBackpressureCB([this, backpressure_active]() {
+                const size_t qsize = sensor_queue_.QueueSize();
+                const size_t qbytes = sensor_queue_.QueueBytes();
+                constexpr size_t kHighMsgs = 600;
+                constexpr size_t kHighBytes = 48 * 1024 * 1024;
+                constexpr size_t kLowMsgs = 200;
+                constexpr size_t kLowBytes = 16 * 1024 * 1024;
+                if (backpressure_active->load(std::memory_order_relaxed)) {
+                    if (qsize <= kLowMsgs && qbytes <= kLowBytes) {
+                        backpressure_active->store(false, std::memory_order_relaxed);
+                        return false;
+                    }
+                    return true;
+                }
+                if (qsize > kHighMsgs || qbytes > kHighBytes) {
+                    backpressure_active->store(true, std::memory_order_relaxed);
+                    return true;
+                }
+                return false;
+            });
+        }
     }
 
     if (options_.with_visualization_) {
@@ -178,7 +202,13 @@ void SlamSystem::SaveMap(const SaveMapService::Request::SharedPtr request,
 
 bool SlamSystem::SaveMap(const std::string& path) {
     sensor_queue_.WaitUntilIdle();
-    if (lc_) lc_->WaitUntilIdle();
+    if (lio_->FlushFinalKeyframe() && options_.with_loop_closing_ && lc_) {
+        lc_->AddKF(lio_->GetKeyframe());
+    }
+    if (lc_) {
+        lc_->WaitUntilIdle();
+        lc_->FinalizeOptimization();
+    }
     if (lio_->GetAllKeyframes().empty()) {
         LOG(ERROR) << "No keyframes to save; provide LiDAR and IMU data first";
         return false;
@@ -284,7 +314,7 @@ void SlamSystem::ProcessIMU(const lightning::IMUPtr& imu) {
     ++imu_messages_;
     if (!options_.online_mode_) console::ReceivedImu();
     lio_->ProcessIMU(imu);
-    if (options_.online_mode_) ProcessBufferedLidar(true);
+    ProcessBufferedLidar(true);
 }
 
 void SlamSystem::ProcessLidar(const sensor_msgs::msg::PointCloud2::SharedPtr& cloud) {
@@ -304,8 +334,12 @@ void SlamSystem::ProcessLidar(const livox_ros_driver2::msg::CustomMsg::SharedPtr
 }
 
 void SlamSystem::ProcessBufferedLidar(bool quiet_sync) {
-    const bool updated = lio_->Run(quiet_sync);
-    HandleLidarResult(updated);
+    bool updated = false;
+    bool q = quiet_sync;
+    while (lio_->SyncAndRun(q, updated)) {
+        HandleLidarResult(updated);
+        q = true;
+    }
 }
 
 void SlamSystem::ProcessRecordedInput(const MeasureGroup& input) {

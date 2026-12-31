@@ -5,6 +5,7 @@
 #pragma once
 
 #include <glog/logging.h>
+#include <atomic>
 #include <condition_variable>
 #include <functional>
 #include <limits>
@@ -59,6 +60,9 @@ class AsyncMessageProcess {
     void SetName(std::string name) { name_ = std::move(name); }
     void SetSkipParam(bool enable_skip, int skip_num) { enable_skip_ = enable_skip, skip_num_ = skip_num; }
 
+    size_t QueueSize() const { return queue_size_atomic_.load(std::memory_order_relaxed); }
+    size_t QueueBytes() const { return queue_bytes_atomic_.load(std::memory_order_relaxed); }
+
     AsyncMessageProcess(const AsyncMessageProcess&) = delete;
     void operator=(const AsyncMessageProcess&) = delete;
 
@@ -73,6 +77,8 @@ class AsyncMessageProcess {
     struct Entry { T message; size_t bytes; };
     std::deque<Entry> msg_buffer_;
     size_t queued_bytes_ = 0;
+    std::atomic<size_t> queue_size_atomic_{0};
+    std::atomic<size_t> queue_bytes_atomic_{0};
     size_t max_bytes_ = std::numeric_limits<size_t>::max();
     bool exit_flag_ = false;
     size_t max_size_ = 40;
@@ -116,6 +122,8 @@ void AsyncMessageProcess<T>::ProcLoop() {
         auto entry = std::move(msg_buffer_.front());
         msg_buffer_.pop_front();
         queued_bytes_ -= entry.bytes;
+        queue_size_atomic_.store(msg_buffer_.size(), std::memory_order_relaxed);
+        queue_bytes_atomic_.store(queued_bytes_, std::memory_order_relaxed);
         processing_ = true;
         lock.unlock();
 
@@ -156,6 +164,8 @@ void AsyncMessageProcess<T>::AddMessage(const T& msg, size_t bytes) {
                             << " oldest messages; reduce input rate or processing load";
     msg_buffer_.push_back({msg, bytes});
     queued_bytes_ += bytes;
+    queue_size_atomic_.store(msg_buffer_.size(), std::memory_order_relaxed);
+    queue_bytes_atomic_.store(queued_bytes_, std::memory_order_relaxed);
     cv_msg_.notify_one();
 }
 

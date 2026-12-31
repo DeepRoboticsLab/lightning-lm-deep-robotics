@@ -11,6 +11,9 @@
 #include "utils/tuple_tools.h"
 #include "vertex.h"
 
+#include <array>
+#include <cstdint>
+#include <mutex>
 #include <glog/logging.h>
 
 namespace lightning::miao {
@@ -122,19 +125,33 @@ void BaseFixedSizedEdge<D, E, VertexTypes...>::CopyEdgeHessianM() {
     assert(fromId < toId && "Index mixed up");
     constexpr auto K = internal::PairToIndex(fromId, toId);
 
+    static std::array<std::mutex, 64> hessian_mutexes;
+
     if (hessian_row_major_[K]) {
         auto &h = std::get<K>(hessian_tuple_trans_);
         if (h.hessian_in_solver_ == nullptr) {
             return;
         }
-        memcpy(h.hessian_in_solver_, h.hessian_.data(), sizeof(double) * h.hessian_.rows() * h.hessian_.cols());
+        const size_t stripe = (reinterpret_cast<std::uintptr_t>(h.hessian_in_solver_) >> 6) & 63;
+        std::lock_guard<std::mutex> lock(hessian_mutexes[stripe]);
+        const size_t n_elems = static_cast<size_t>(h.hessian_.rows()) * static_cast<size_t>(h.hessian_.cols());
+        const double *src = h.hessian_.data();
+        for (size_t i = 0; i < n_elems; ++i) {
+            h.hessian_in_solver_[i] += src[i];
+        }
         h.hessian_.setZero();
     } else {
         auto &h = std::get<K>(hessian_tuple_);
         if (h.hessian_in_solver_ == nullptr) {
             return;
         }
-        memcpy(h.hessian_in_solver_, h.hessian_.data(), sizeof(double) * h.hessian_.rows() * h.hessian_.cols());
+        const size_t stripe = (reinterpret_cast<std::uintptr_t>(h.hessian_in_solver_) >> 6) & 63;
+        std::lock_guard<std::mutex> lock(hessian_mutexes[stripe]);
+        const size_t n_elems = static_cast<size_t>(h.hessian_.rows()) * static_cast<size_t>(h.hessian_.cols());
+        const double *src = h.hessian_.data();
+        for (size_t i = 0; i < n_elems; ++i) {
+            h.hessian_in_solver_[i] += src[i];
+        }
         h.hessian_.setZero();
     }
 }

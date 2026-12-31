@@ -58,25 +58,12 @@ class IMUFilter {
         // 1. 更新缓冲区
         updateBuffer(raw_data);
 
-        // 2. 多级滤波处理
+        // 2. 单点尖刺保护（保留动态转向角速度，避免 rate_limit 削峰与均值相位滞后）
         filtered.angular_velocity.x() = processAxis(raw_data.angular_velocity.x(), gyro_x_history_, 0);
         filtered.angular_velocity.y() = processAxis(raw_data.angular_velocity.y(), gyro_y_history_, 1);
         filtered.angular_velocity.z() = processAxis(raw_data.angular_velocity.z(), gyro_z_history_, 2);
 
-        // 3. 速率限制（防止突变）
-        if (prev_filtered_.timestamp > 0) {
-            double dt = raw_data.timestamp - prev_filtered_.timestamp;
-            if (dt > 0 && dt < 0.1) {  // 合理的dt范围
-                filtered.angular_velocity.x() =
-                    rateLimit(filtered.angular_velocity.x(), prev_filtered_.angular_velocity.x(), dt);
-                filtered.angular_velocity.y() =
-                    rateLimit(filtered.angular_velocity.y(), prev_filtered_.angular_velocity.y(), dt);
-                filtered.angular_velocity.z() =
-                    rateLimit(filtered.angular_velocity.z(), prev_filtered_.angular_velocity.z(), dt);
-            }
-        }
-
-        // 4. 更新统计信息（用于自适应阈值）
+        // 3. 更新统计信息（用于自适应尖刺阈值）
         updateStatistics(filtered);
 
         prev_filtered_ = filtered;
@@ -84,22 +71,12 @@ class IMUFilter {
     }
 
    private:
-    // 处理单个轴的数据
+    // 处理单个轴的数据：仅剔除显著高于动态范围的单点尖刺
     double processAxis(double raw_value, std::deque<double> &history, int axis_idx) {
-        double filtered = raw_value;
-
-        // 1. 毛刺检测与替换
-        if (history.size() >= config_.median_window_size && sample_count_ > 100) {
-            filtered = detectAndRemoveSpike(raw_value, history, axis_idx);
+        if (history.size() >= config_.median_window_size && sample_count_ > 20) {
+            return detectAndRemoveSpike(raw_value, history, axis_idx);
         }
-
-        // 2. 中值滤波
-        filtered = medianFilter(filtered, history);
-
-        // 3. 移动平均平滑
-        filtered = movingAverage(filtered, history);
-
-        return filtered;
+        return raw_value;
     }
 
     // 更新缓冲区
@@ -132,15 +109,12 @@ class IMUFilter {
         // 计算与中位数的偏差
         double diff = std::abs(value - median);
 
-        // 自适应阈值
-        double threshold = config_.spike_threshold * gyro_std_[axis_idx];
-        if (config_.enable_adaptive && gyro_std_[axis_idx] > 0) {
-            threshold = std::max(threshold, config_.spike_threshold * 0.5);
-        }
+        // 稳健自适应尖刺阈值：仅拦截单点极端毛刺，不截断正常急转弯
+        double threshold = std::max(6.0, 8.0 * gyro_std_[axis_idx]);
 
         // 如果是毛刺，用中位数替换
         if (diff > threshold) {
-            LOG(INFO) << "find imu spike: " << diff << ", " << threshold;
+            LOG_EVERY_N(INFO, 50) << "find imu spike: " << diff << ", " << threshold;
             return median;
         }
 
