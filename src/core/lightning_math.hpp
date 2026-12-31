@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <Eigen/Eigenvalues>
 #include <Eigen/QR>
 #include <glog/logging.h>
 #include <boost/array.hpp>
@@ -278,60 +279,65 @@ inline size_t hash_vec<3>::operator()(const Eigen::Matrix<int, 3, 1>& v) const {
  * @return
  */
 template <typename T>
-inline bool esti_plane(Eigen::Matrix<T, 4, 1>& pca_result, const PointVector& point, const T& threshold = 0.1f) {
-    if (point.size() < fasterlio::MIN_NUM_MATCH_POINTS) {
+inline bool esti_plane(Eigen::Matrix<T, 4, 1>& pca_result, const PointVector& point, const T& threshold = 0.1f,
+                       float* quality_out = nullptr) {
+    const size_t N = point.size();
+    if (N < static_cast<size_t>(fasterlio::MIN_NUM_MATCH_POINTS)) {
         return false;
     }
 
-    Eigen::Matrix<T, 3, 1> normvec;
+    Eigen::Vector3d c = Eigen::Vector3d::Zero();
+    for (const auto& p : point) {
+        c.x() += static_cast<double>(p.x);
+        c.y() += static_cast<double>(p.y);
+        c.z() += static_cast<double>(p.z);
+    }
+    const double inv_n = 1.0 / static_cast<double>(N);
+    c *= inv_n;
 
-    if (point.size() == fasterlio::NUM_MATCH_POINTS) {
-        Eigen::Matrix<T, fasterlio::NUM_MATCH_POINTS, 3> A;
-        Eigen::Matrix<T, fasterlio::NUM_MATCH_POINTS, 1> b;
+    Eigen::Matrix3d cov = Eigen::Matrix3d::Zero();
+    for (const auto& p : point) {
+        const Eigen::Vector3d q(static_cast<double>(p.x) - c.x(), static_cast<double>(p.y) - c.y(),
+                                static_cast<double>(p.z) - c.z());
+        cov.noalias() += q * q.transpose();
+    }
+    cov *= inv_n;
 
-        A.setZero();
-        b.setOnes();
-        b *= -1.0f;
-
-        for (int j = 0; j < fasterlio::NUM_MATCH_POINTS; j++) {
-            A(j, 0) = point[j].x;
-            A(j, 1) = point[j].y;
-            A(j, 2) = point[j].z;
-        }
-
-        normvec = A.colPivHouseholderQr().solve(b);
-    } else {
-        Eigen::MatrixXd A(point.size(), 3);
-        Eigen::VectorXd b(point.size(), 1);
-
-        A.setZero();
-        b.setOnes();
-        b *= -1.0f;
-
-        for (int j = 0; j < point.size(); j++) {
-            A(j, 0) = point[j].x;
-            A(j, 1) = point[j].y;
-            A(j, 2) = point[j].z;
-        }
-
-        Eigen::MatrixXd n = A.colPivHouseholderQr().solve(b);
-        normvec(0, 0) = n(0, 0);
-        normvec(1, 0) = n(1, 0);
-        normvec(2, 0) = n(2, 0);
+    Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig;
+    eig.computeDirect(cov);
+    if (eig.info() != Eigen::Success) {
+        return false;
+    }
+    const Eigen::Vector3d evals = eig.eigenvalues();
+    if (evals(2) <= 1e-5 || evals(1) < 0.005 * evals(2) || evals(0) < 0.0) {
+        return false;
     }
 
-    T n = normvec.norm();
-    pca_result(0) = normvec(0) / n;
-    pca_result(1) = normvec(1) / n;
-    pca_result(2) = normvec(2) / n;
-    pca_result(3) = 1.0 / n;
+    Eigen::Vector3d n = eig.eigenvectors().col(0);
+    double d = -n.dot(c);
+    if (d < 0.0) {
+        n = -n;
+        d = -d;
+    }
 
+    const double th = static_cast<double>(threshold);
     for (const auto& p : point) {
-        Eigen::Matrix<T, 4, 1> temp = p.getVector4fMap();
-        temp[3] = 1.0;
-        if (fabs(pca_result.dot(temp)) > threshold) {
+        const double r = n.x() * (static_cast<double>(p.x) - c.x()) +
+                         n.y() * (static_cast<double>(p.y) - c.y()) +
+                         n.z() * (static_cast<double>(p.z) - c.z());
+        if (std::abs(r) > th) {
             return false;
         }
+    }
+
+    pca_result(0) = static_cast<T>(n.x());
+    pca_result(1) = static_cast<T>(n.y());
+    pca_result(2) = static_cast<T>(n.z());
+    pca_result(3) = static_cast<T>(d);
+    if (quality_out != nullptr) {
+        const double r_flat = std::clamp(1.0 - evals(0) / (0.18 * std::max(evals(1), 1e-9)), 0.0, 1.0);
+        const double r_iso = std::clamp((evals(1) / std::max(evals(2), 1e-9) - 0.02) / 0.13, 0.0, 1.0);
+        *quality_out = static_cast<float>(0.20 + 0.80 * r_flat * r_iso);
     }
     return true;
 }

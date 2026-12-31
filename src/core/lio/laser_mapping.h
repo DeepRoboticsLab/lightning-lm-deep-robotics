@@ -58,6 +58,7 @@ class LaserMapping {
     bool Init(const std::string &config_yaml);
 
     bool Run(bool quiet_sync = false);
+    bool SyncAndRun(bool quiet_sync, bool &updated);
     // Internal debug replay bypasses sensor filtering/synchronization exactly once.
     bool RunSynchronized(const MeasureGroup& input);
     using InputCallback = std::function<void(const MeasureGroup&)>;
@@ -82,6 +83,9 @@ class LaserMapping {
 
     /// 获取关键帧
     Keyframe::Ptr GetKeyframe() const { return last_kf_; }
+
+    /// 若末尾位姿与最后一个关键帧存在显著位移或旋转，补充导出最终关键帧
+    bool FlushFinalKeyframe();
 
     /// 获取激光的状态
     NavState GetState() const { return state_point_; }
@@ -108,6 +112,8 @@ class LaserMapping {
     bool SyncPackages();
 
     void ObsModel(NavState &s, ESKF::CustomObservationModel &obs);
+    void GravityObsModel(NavState &s, ESKF::CustomObservationModel &obs);
+    bool RecoverPoseFromGap(double gap_dt);
 
     inline void PointBodyToWorld(const PointType &pi, PointType &po) {
         Vec3d p_global(state_point_.rot_ * (state_point_.offset_R_lidar_ * pi.getVector3fMap().cast<double>() +
@@ -157,11 +163,13 @@ class LaserMapping {
     std::vector<PointVector> nearest_points_;         // nearest points of current scan
     std::vector<Vec4f> corr_pts_;                     // inlier pts
     std::vector<Vec4f> corr_norm_;                    // inlier plane norms
+    std::vector<float> corr_quality_;                 // inlier plane quality weights
     pcl::VoxelGrid<PointType> voxel_scan_;            // voxel filter for current scan
 
     std::vector<float> residuals_;           // point-to-plane residuals
     std::vector<char> point_selected_surf_;  // selected points
     std::vector<Vec4f> plane_coef_;          // plane coeffs
+    std::vector<float> plane_quality_;       // continuous planarity quality per point
 
     std::mutex mtx_buffer_;
     std::deque<double> time_buffer_;
@@ -193,6 +201,30 @@ class LaserMapping {
     int effect_feat_num_ = 0, frame_num_ = 0;
 
     double last_lidar_time_ = 0;
+    double kf_accum_gap_dt_ = 0.0;
+
+    struct RecentScan {
+        double timestamp = 0.0;
+        SE3 pose;
+        CloudPtr world_cloud;
+        CloudPtr elev_world_cloud;
+    };
+    std::deque<RecentScan> recent_world_scans_;
+    SE3 last_valid_lidar_pose_;
+    Vec3d last_valid_vel_ = Vec3d::Zero();
+    Vec3d last_lidar_omega_ = Vec3d::Zero();
+    Vec3d cruise_vel_ = Vec3d::Zero();
+    bool has_cruise_vel_ = false;
+    double last_valid_lidar_time_ = 0.0;
+    bool has_last_valid_pose_ = false;
+    int gap_skip_bypass_scans_ = 0;
+    int post_gap_relax_scans_ = 0;
+
+    Vec3d prev_lidar_vel_ = Vec3d::Zero();
+    double prev_lidar_vel_time_ = 0.0;
+    bool has_prev_lidar_vel_ = false;
+    Vec3d gravity_obs_u_b_ = Vec3d::Zero();
+    Vec3d gravity_obs_u_w_ = Vec3d::Zero();
 
     ///////////////////////// EKF inputs and output ///////////////////////////////////////////////////////
     MeasureGroup measures_;  // sync IMU and lidar scan
