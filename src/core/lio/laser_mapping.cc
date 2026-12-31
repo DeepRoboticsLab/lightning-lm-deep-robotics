@@ -253,7 +253,7 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
     }
 
     if (enable_skip_lidar_) {
-        const bool turn_bypass = (AvailableCpuCount() > 1 && p_imu_->GetLastMeanGyroNorm() > 0.12);
+        const bool turn_bypass = (p_imu_->GetLastMeanGyroNorm() > 0.12);
         if (gap_skip_bypass_scans_ > 0) {
             gap_skip_bypass_scans_--;
             skip_lidar_cnt_ = 0;
